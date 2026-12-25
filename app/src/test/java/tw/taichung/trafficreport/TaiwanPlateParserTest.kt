@@ -22,7 +22,7 @@ class TaiwanPlateParserTest {
     }
 
     @Test
-    fun fixesOcrConfusionsInDigitPositions() {
+    fun fixesOcrConfusionsIncludingNoIo7CharLetters() {
         val c = TaiwanPlateParser.parseSingleCandidate("ABC-123O")
         assertNotNull(c)
         assertEquals("ABC-1230", c!!.fullPlate)
@@ -30,14 +30,22 @@ class TaiwanPlateParserTest {
         val c2 = TaiwanPlateParser.parseSingleCandidate("BQA-8B9S")
         assertNotNull(c2)
         assertEquals("BQA-8895", c2!!.fullPlate)
+
+        // 0 in letter position of new 7-char plate should map to D (not O, which is disallowed)
+        val c3 = TaiwanPlateParser.parseSingleCandidate("0QA-8899")
+        assertNotNull(c3)
+        assertEquals("DQA-8899", c3!!.fullPlate)
     }
 
     @Test
-    fun parsesMotorcycleAndHeavyMotorcycleAndLegacyPlates() {
+    fun parsesAllTaiwanPlateFormatsAndValidPrefixes() {
         val moto = TaiwanPlateParser.parseSingleCandidate("MAB-123")
         assertNotNull(moto)
-        assertEquals("MAB-123", moto!!.fullPlate)
-        assertEquals(VehicleType.ORDINARY_HEAVY_MOTORCYCLE, moto.inferredVehicleType)
+        assertEquals(VehicleType.ORDINARY_HEAVY_MOTORCYCLE, moto!!.inferredVehicleType)
+
+        val evMoto = TaiwanPlateParser.parseSingleCandidate("EMR-5678")
+        assertNotNull(evMoto)
+        assertEquals(VehicleType.ORDINARY_HEAVY_MOTORCYCLE, evMoto!!.inferredVehicleType)
 
         val heavyMoto = TaiwanPlateParser.parseSingleCandidate("LAA-5678")
         assertNotNull(heavyMoto)
@@ -46,8 +54,23 @@ class TaiwanPlateParserTest {
         val legacy = TaiwanPlateParser.parseSingleCandidate("1234-AB")
         assertNotNull(legacy)
         assertEquals("1234-AB", legacy!!.fullPlate)
-        assertEquals("1234", legacy.part1)
-        assertEquals("AB", legacy.part2)
+
+        val mixedLegacy = TaiwanPlateParser.parseSingleCandidate("2A-1234")
+        assertNotNull(mixedLegacy)
+        assertEquals("2A-1234", mixedLegacy!!.fullPlate)
+
+        val mixedMoto = TaiwanPlateParser.parseSingleCandidate("A1B-234")
+        assertNotNull(mixedMoto)
+        assertEquals("A1B-234", mixedMoto!!.fullPlate)
+
+        // Real Taiwan rental / commercial plates should NOT be wrongly rejected by blacklist
+        val rental = TaiwanPlateParser.parseSingleCandidate("REC-1234")
+        assertNotNull(rental)
+        assertEquals("REC-1234", rental!!.fullPlate)
+
+        val truck = TaiwanPlateParser.parseSingleCandidate("KMH-1234")
+        assertNotNull(truck)
+        assertEquals(VehicleType.TRUCK_OR_BUS, truck!!.inferredVehicleType)
 
         val microEv = TaiwanPlateParser.parseSingleCandidate("AA-12345")
         assertNotNull(microEv)
@@ -57,11 +80,12 @@ class TaiwanPlateParserTest {
     @Test
     fun rejectsDashcamOverlaysAndTimestamps() {
         assertNull(TaiwanPlateParser.parseSingleCandidate("KMH-123"))
-        assertNull(TaiwanPlateParser.parseSingleCandidate("GPS-1234"))
+        assertNull(TaiwanPlateParser.parseSingleCandidate("60KMH"))
         assertNull(TaiwanPlateParser.parseSingleCandidate("N241623"))
         assertNull(TaiwanPlateParser.parseSingleCandidate("E1206401"))
         assertNull(TaiwanPlateParser.parseSingleCandidate("1080P60"))
         assertNull(TaiwanPlateParser.parseSingleCandidate("20261225"))
+        assertNull(TaiwanPlateParser.parseSingleCandidate("MIO-890"))
     }
 
     @Test

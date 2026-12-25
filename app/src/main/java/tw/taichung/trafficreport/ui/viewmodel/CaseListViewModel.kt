@@ -4,10 +4,12 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import tw.taichung.trafficreport.TrafficReportApp
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
@@ -20,14 +22,30 @@ class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
     val profile: StateFlow<ReporterProfile> = app.profileStore.profileFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReporterProfile())
 
-    fun createCaseFromVideo(videoUri: Uri, onCreated: (Long) -> Unit) {
+    fun createCaseFromVideo(videoUri: Uri, isTemporaryShare: Boolean = false, onCreated: (Long) -> Unit) {
         viewModelScope.launch {
-            val displayName = app.dashcamAnalyzer.queryDisplayName(videoUri)
-            val newCase = ReportCase(
+            val displayName = withContext(Dispatchers.IO) {
+                app.dashcamAnalyzer.queryDisplayName(videoUri)
+            }
+            val initialCase = ReportCase(
                 sourceVideoUri = videoUri.toString(),
                 sourceVideoName = displayName
             )
-            val id = app.repository.saveCase(newCase)
+            val id = app.repository.saveCase(initialCase)
+
+            // ACTION_SEND grants are temporary and expire on process restart; copy to app-private storage
+            if (isTemporaryShare) {
+                val ext = displayName.substringAfterLast('.', "mp4")
+                val copied = app.evidencePackager.persistSharedSourceVideo(videoUri, id, ext)
+                if (copied != null) {
+                    app.repository.saveCase(
+                        initialCase.copy(
+                            id = id,
+                            sourceVideoUri = Uri.fromFile(copied).toString()
+                        )
+                    )
+                }
+            }
             onCreated(id)
         }
     }

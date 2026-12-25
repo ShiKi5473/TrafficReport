@@ -97,11 +97,11 @@ class DashcamAnalyzer(
         onStageUpdate("AI 離線辨識時間浮水印、座標與臺灣車牌...")
         val sampleTimes = buildSampleTimestamps(durationMs, effectiveAnchorMs)
         val ocrResult = runCatching {
-            ocrAnalyzer.analyzeVideoSamples(videoUri, sampleTimes, context.cacheDir)
+            ocrAnalyzer.analyzeVideoSamples(videoUri, effectiveAnchorMs, sampleTimes, context.cacheDir)
         }.getOrNull()
 
-        if (ocrResult?.timestamp != null) {
-            logs += "影片浮水印時間 OCR 成功: ${ocrResult.timestamp.dateTime}"
+        if (ocrResult?.timestampAtAnchor != null) {
+            logs += "影片浮水印時間 OCR 成功: ${ocrResult.timestampAtAnchor.dateTime}"
         }
         if (ocrResult?.watermarkGps != null) {
             logs += "影片浮水印 GPS OCR 成功: ${ocrResult.watermarkGps.latitude}, ${ocrResult.watermarkGps.longitude}"
@@ -119,14 +119,12 @@ class DashcamAnalyzer(
         }
         val primaryCoord = Mp4GpsExtractor.findClosestPoint(combinedTrack, effectiveAnchorMs)
 
-        // 5. Fuse best timestamp (prefer Watermark OCR > GPS RMC UTC > Filename > MP4 Metadata)
+        // 5. Fuse best timestamp (prefer exact anchor Watermark OCR > GPS RMC UTC > Filename > MP4 Metadata)
         val gpsRmcTs = primaryCoord?.utcTime?.let {
             ExtractedTimestamp(it, "MP4 內嵌 GPS 衛星時間", 0.96f)
         }
         val bestStartOrExactTs: ExtractedTimestamp? = when {
-            ocrResult?.timestamp != null -> ocrResult.timestamp.copy(
-                dateTime = ocrResult.timestamp.dateTime.plusNanos(effectiveAnchorMs * 1_000_000L)
-            )
+            ocrResult?.timestampAtAnchor != null -> ocrResult.timestampAtAnchor
             gpsRmcTs != null -> gpsRmcTs
             filenameTs != null -> filenameTs.copy(
                 dateTime = filenameTs.dateTime.plusNanos(effectiveAnchorMs * 1_000_000L)

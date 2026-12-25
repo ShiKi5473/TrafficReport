@@ -5,11 +5,17 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tw.taichung.trafficreport.TrafficReportApp
@@ -18,11 +24,10 @@ import tw.taichung.trafficreport.data.model.GpsTrackPoint
 import tw.taichung.trafficreport.data.model.PlateCandidate
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
-import tw.taichung.trafficreport.data.model.VehicleType
-import tw.taichung.trafficreport.data.model.ViolationCatalog
 import tw.taichung.trafficreport.engine.dashcam.Mp4GpsExtractor
 import tw.taichung.trafficreport.engine.dashcam.NmeaParser
 import tw.taichung.trafficreport.engine.geo.TaichungAddressParser
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -30,6 +35,7 @@ import java.time.format.DateTimeFormatter
 data class EditorUiState(
     val reportCase: ReportCase = ReportCase(),
     val profile: ReporterProfile = ReporterProfile(),
+    val totalPackageBytes: Long = 0L,
     val isLoading: Boolean = true,
     val isAnalyzing: Boolean = false,
     val analyzeStage: String = "",
@@ -55,20 +61,77 @@ class EditorViewModel(
     private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     private val hhmmFmt = DateTimeFormatter.ofPattern("HHmm")
 
+    // Single-consumer conflated save queue guarantees ordered Room persistence with no write storms
+    private val saveChannel = Channel<ReportCase>(Channel.CONFLATED)
+    @Volatile
+    private var lastDirtyCase: ReportCase? = null
+    private var analysisJob: Job? = null
+    private var syncJob: Job? = null
+    private var geocodeJob: Job? = null
+
     init {
+        // Serialized persistence consumer
+        viewModelScope.launch {
+            for (pending in saveChannel) {
+                delay(150L) // gentle coalescing for fast typing
+                val latest = saveChannel.tryReceive().getOrNull() ?: pending
+                runCatching { app.repository.saveCase(latest) }
+                if (lastDirtyCase === latest) lastDirtyCase = null
+            }
+        }
+
+        // Observe external Room updates (e.g. PortalWebViewScreen marking case SUBMITTED + case number)
+        viewModelScope.launch {
+            app.repository.observeCaseById(caseId).collect { dbCase ->
+                if (dbCase != null && !_uiState.value.isLoading) {
+                    _uiState.update { st ->
+                        val cur = st.reportCase
+                        if (cur.status != dbCase.status ||
+                            cur.portalCaseNumber != dbCase.portalCaseNumber ||
+                            cur.portalQueryPassword != dbCase.portalQueryPassword
+                        ) {
+                            st.copy(
+                                reportCase = cur.copy(
+                                    status = dbCase.status,
+                                    portalCaseNumber = dbCase.portalCaseNumber,
+                                    portalQueryPassword = dbCase.portalQueryPassword
+                                )
+                            )
+                        } else {
+                            st
+                        }
+                    }
+                }
+            }
+        }
+
         viewModelScope.launch {
             val profile = app.profileStore.getProfileOnce()
             val loaded = app.repository.getCaseById(caseId) ?: ReportCase(id = caseId)
+            val totalBytes = withContext(Dispatchers.IO) {
+                app.evidencePackager.calculateTotalPackageBytes(loaded.exportedVideoPath, loaded.snapshotPaths)
+            }
             _uiState.update {
                 it.copy(
                     reportCase = loaded,
                     profile = profile,
+                    totalPackageBytes = totalBytes,
                     isLoading = false
                 )
             }
-            // Automatically run full dashcam analysis on freshly imported videos
             if (loaded.sourceVideoUri.isNotBlank() && loaded.videoDurationMs == 0L) {
                 runAutoAnalysis()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        saveChannel.close()
+        val pending = lastDirtyCase
+        if (pending != null) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching { app.repository.saveCase(pending) }
             }
         }
     }
@@ -78,25 +141,43 @@ class EditorViewModel(
     }
 
     fun updateCase(transform: (ReportCase) -> ReportCase) {
-        val updated = transform(_uiState.value.reportCase)
-        _uiState.update { it.copy(reportCase = updated) }
-        viewModelScope.launch {
-            app.repository.saveCase(updated)
+        val nextState = _uiState.updateAndGet { st ->
+            st.copy(reportCase = transform(st.reportCase))
+        }
+        lastDirtyCase = nextState.reportCase
+        saveChannel.trySend(nextState.reportCase)
+    }
+
+    private fun refreshTotalPackageBytes() {
+        val cur = _uiState.value.reportCase
+        viewModelScope.launch(Dispatchers.IO) {
+            val bytes = app.evidencePackager.calculateTotalPackageBytes(cur.exportedVideoPath, cur.snapshotPaths)
+            _uiState.update { it.copy(totalPackageBytes = bytes) }
         }
     }
 
     fun attachNewVideo(uri: Uri) {
-        val name = app.dashcamAnalyzer.queryDisplayName(uri)
-        updateCase {
-            it.copy(
-                sourceVideoUri = uri.toString(),
-                sourceVideoName = name,
-                videoDurationMs = 0L,
-                exportedVideoPath = "",
-                exportedVideoSizeBytes = 0L
-            )
+        analysisJob?.cancel()
+        syncJob?.cancel()
+        viewModelScope.launch {
+            val name = withContext(Dispatchers.IO) {
+                app.dashcamAnalyzer.queryDisplayName(uri)
+            }
+            updateCase {
+                it.copy(
+                    sourceVideoUri = uri.toString(),
+                    sourceVideoName = name,
+                    videoDurationMs = 0L,
+                    violationAnchorMs = 0L,
+                    trimStartMs = 0L,
+                    trimEndMs = 0L,
+                    exportedVideoPath = "",
+                    exportedVideoSizeBytes = 0L
+                )
+            }
+            refreshTotalPackageBytes()
+            runAutoAnalysis()
         }
-        runAutoAnalysis()
     }
 
     fun runAutoAnalysis(anchorOverrideMs: Long? = null) {
@@ -104,7 +185,8 @@ class EditorViewModel(
         if (current.sourceVideoUri.isBlank()) return
         val videoUri = Uri.parse(current.sourceVideoUri)
 
-        viewModelScope.launch {
+        analysisJob?.cancel()
+        analysisJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isAnalyzing = true,
@@ -124,23 +206,23 @@ class EditorViewModel(
                 val profile = _uiState.value.profile
                 val padMs = profile.defaultTrimPaddingSeconds * 1000L
                 val duration = result.durationMs
-                val anchor = (anchorOverrideMs ?: current.violationAnchorMs.takeIf { it > 0L } ?: (duration / 2L))
-                    .coerceIn(0L, duration.coerceAtLeast(0L))
-                val defaultStart = if (current.trimEndMs > current.trimStartMs) {
-                    current.trimStartMs
-                } else {
-                    (anchor - padMs).coerceAtLeast(0L)
-                }
-                val defaultEnd = if (current.trimEndMs > current.trimStartMs) {
-                    current.trimEndMs
-                } else {
-                    (anchor + padMs).coerceAtMost(duration.coerceAtLeast(1000L))
-                }
-
                 val topPlate = result.plateCandidates.firstOrNull()
                 val addr = result.address
 
                 updateCase { old ->
+                    val anchor = (anchorOverrideMs ?: old.violationAnchorMs.takeIf { it > 0L } ?: (duration / 2L))
+                        .coerceIn(0L, duration.coerceAtLeast(0L))
+
+                    val maxEnd = duration.coerceAtLeast(1000L)
+                    val (nextStart, nextEnd) = if (old.trimEndMs > old.trimStartMs && old.trimEndMs <= maxEnd) {
+                        old.trimStartMs.coerceIn(0L, (maxEnd - 1000L).coerceAtLeast(0L)) to
+                            old.trimEndMs.coerceIn(1000L, maxEnd)
+                    } else {
+                        val s = (anchor - padMs).coerceAtLeast(0L)
+                        val e = (anchor + padMs).coerceAtMost(maxEnd).coerceAtLeast((s + 1000L).coerceAtMost(maxEnd))
+                        s to e
+                    }
+
                     val ts = result.extractedTimestamp?.dateTime
                     val nextDate = if (old.violationDate.isBlank() && ts != null) ts.format(dateFmt) else old.violationDate
                     val nextTime = if (old.violationTimeHHmm.isBlank() && ts != null) ts.format(hhmmFmt) else old.violationTimeHHmm
@@ -154,8 +236,8 @@ class EditorViewModel(
                     old.copy(
                         videoDurationMs = duration,
                         violationAnchorMs = anchor,
-                        trimStartMs = defaultStart,
-                        trimEndMs = defaultEnd,
+                        trimStartMs = nextStart,
+                        trimEndMs = nextEnd,
                         violationDate = nextDate,
                         violationTimeHHmm = nextTime,
                         violationSecond = nextSec,
@@ -200,6 +282,7 @@ class EditorViewModel(
                     )
                 }
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 _uiState.update {
                     it.copy(
                         isAnalyzing = false,
@@ -211,27 +294,22 @@ class EditorViewModel(
         }
     }
 
-    /**
-     * Syncs timestamp watermark OCR AND GPS track coordinate to the exact video playback moment.
-     */
     fun syncTimeAndGpsAtPosition(positionMs: Long) {
         val state = _uiState.value
         val uriStr = state.reportCase.sourceVideoUri
         if (uriStr.isBlank()) return
         val uri = Uri.parse(uriStr)
 
-        viewModelScope.launch {
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
             _uiState.update { it.copy(isGeocoding = true) }
             val padMs = state.profile.defaultTrimPaddingSeconds * 1000L
-            val dur = state.reportCase.videoDurationMs.coerceAtLeast(1000L)
-            val newStart = (positionMs - padMs).coerceAtLeast(0L)
-            val newEnd = (positionMs + padMs).coerceAtMost(dur)
 
             val (wmTs, wmGps) = runCatching {
                 app.ocrAnalyzer.readWatermarkAtTime(uri, positionMs)
             }.getOrDefault(null to null)
 
-            val trackPoint = Mp4GpsExtractor.findClosestPoint(state.gpsTrack, positionMs) ?: wmGps
+            val trackPoint = Mp4GpsExtractor.findClosestPoint(_uiState.value.gpsTrack, positionMs) ?: wmGps
             val geocoded = if (trackPoint != null) {
                 app.geocoderService.reverseGeocode(trackPoint.latitude, trackPoint.longitude)
             } else {
@@ -239,6 +317,9 @@ class EditorViewModel(
             }
 
             updateCase { old ->
+                val dur = old.videoDurationMs.coerceAtLeast(1000L)
+                val newStart = (positionMs - padMs).coerceAtLeast(0L)
+                val newEnd = (positionMs + padMs).coerceAtMost(dur).coerceAtLeast((newStart + 1000L).coerceAtMost(dur))
                 val dt: LocalDateTime? = wmTs?.dateTime ?: trackPoint?.utcTime
                 old.copy(
                     violationAnchorMs = positionMs,
@@ -273,9 +354,6 @@ class EditorViewModel(
         }
     }
 
-    /**
-     * Runs zoomed contrast-enhanced OCR on a user-drawn bounding box on the current video frame.
-     */
     fun runCustomCropPlateOcr(timeMs: Long, normalizedRect: RectF) {
         val uriStr = _uiState.value.reportCase.sourceVideoUri
         if (uriStr.isBlank()) return
@@ -341,17 +419,17 @@ class EditorViewModel(
     }
 
     fun importSidecarGpsFile(uri: Uri) {
-        viewModelScope.launch {
+        geocodeJob?.cancel()
+        geocodeJob = viewModelScope.launch {
             _uiState.update { it.copy(isGeocoding = true) }
-            val name = app.dashcamAnalyzer.queryDisplayName(uri)
-            val ext = name.substringAfterLast('.', "nmea")
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                }.getOrNull()
+            val (ext, text) = withContext(Dispatchers.IO) {
+                val name = app.dashcamAnalyzer.queryDisplayName(uri)
+                val extension = name.substringAfterLast('.', "nmea")
+                val content = runCatching { readBoundedUtf8(uri, maxBytes = 8 * 1024 * 1024) }.getOrNull()
+                extension to content
             }
             if (text.isNullOrBlank()) {
-                _uiState.update { it.copy(isGeocoding = false, bannerMessage = "無法讀取外掛軌跡檔") }
+                _uiState.update { it.copy(isGeocoding = false, bannerMessage = "無法讀取外掛軌跡檔（或檔案超過 8MB 上限）") }
                 return@launch
             }
             val track = NmeaParser.parseSidecarText(text, ext)
@@ -389,8 +467,25 @@ class EditorViewModel(
         }
     }
 
+    private fun readBoundedUtf8(uri: Uri, maxBytes: Int): String? {
+        val stream = app.contentResolver.openInputStream(uri) ?: return null
+        return stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (total < maxBytes) {
+                val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+    }
+
     fun reverseGeocodeCoordinate(lat: Double, lon: Double) {
-        viewModelScope.launch {
+        geocodeJob?.cancel()
+        geocodeJob = viewModelScope.launch {
             _uiState.update { it.copy(isGeocoding = true) }
             val addr = app.geocoderService.reverseGeocode(lat, lon)
             updateCase { old ->
@@ -457,6 +552,7 @@ class EditorViewModel(
             )
             if (file != null) {
                 updateCase { old -> old.copy(snapshotPaths = old.snapshotPaths + file.absolutePath) }
+                refreshTotalPackageBytes()
                 _uiState.update { it.copy(bannerMessage = "已擷取未修圖原始截圖（${formatMs(timeMs)}）") }
             } else {
                 _uiState.update { it.copy(bannerMessage = "擷取截圖失敗，請換一個影格再試") }
@@ -465,8 +561,11 @@ class EditorViewModel(
     }
 
     fun removeSnapshot(path: String) {
-        runCatching { File(path).delete() }
         updateCase { old -> old.copy(snapshotPaths = old.snapshotPaths.filterNot { it == path }) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { File(path).delete() }
+            refreshTotalPackageBytes()
+        }
     }
 
     fun exportTrimmedVideo(alsoSaveToGallery: Boolean = true) {
@@ -483,6 +582,12 @@ class EditorViewModel(
                 val safeDate = current.violationDate.replace("-", "").ifBlank { "VIDEO" }
                 val outFile = File(outDir, "TC_${safeDate}_${safePlate}.mp4")
 
+                // Delete any previous exported clip with a different name so orphaned MP4s don't pile up
+                val oldExportPath = current.exportedVideoPath
+                if (oldExportPath.isNotBlank() && oldExportPath != outFile.absolutePath) {
+                    withContext(Dispatchers.IO) { runCatching { File(oldExportPath).delete() } }
+                }
+
                 val res = app.videoTrimmer.trimVideo(
                     sourceUri = Uri.parse(current.sourceVideoUri),
                     startMs = current.trimStartMs,
@@ -498,7 +603,9 @@ class EditorViewModel(
                         res.outputFile,
                         outFile.name
                     )
-                    current.snapshotPaths.forEachIndexed { idx, snapPath ->
+                    // Read fresh snapshot list in case user added/removed snapshots during export
+                    val latestSnapshots = _uiState.value.reportCase.snapshotPaths
+                    latestSnapshots.forEachIndexed { idx, snapPath ->
                         app.evidencePackager.saveImageToPublicGallery(
                             File(snapPath),
                             "TC_${safeDate}_${safePlate}_pic${idx + 1}.jpg"
@@ -514,6 +621,7 @@ class EditorViewModel(
                         status = if (old.status == CaseStatus.DRAFT) CaseStatus.READY_TO_SUBMIT else old.status
                     )
                 }
+                refreshTotalPackageBytes()
 
                 val sizeText = app.evidencePackager.formatBytesReadable(res.fileSizeBytes)
                 val galleryHint = if (gallerySaved) "，並已同步存入手機相簿/Movies/TaichungTrafficReport" else ""
@@ -525,6 +633,7 @@ class EditorViewModel(
                     )
                 }
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 _uiState.update {
                     it.copy(
                         isTrimming = false,

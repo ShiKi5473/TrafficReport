@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -76,6 +77,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -86,6 +88,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,11 +105,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
+import java.time.LocalDate
+import java.time.LocalTime
 import tw.taichung.trafficreport.data.model.PlateCandidate
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.TaichungDistricts
@@ -129,7 +138,7 @@ fun CaseEditorScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val tabs = listOf("影片與截圖", "車牌與違規", "時間與地點", "檢核與送件")
 
     LaunchedEffect(state.bannerMessage) {
@@ -240,6 +249,7 @@ private fun VideoAndTrimTab(
     viewModel: EditorViewModel
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val reportCase = state.reportCase
 
     val videoPicker = rememberLauncherForActivityResult(
@@ -256,8 +266,9 @@ private fun VideoAndTrimTab(
         }
     }
 
-    var currentPosMs by remember { mutableLongStateOf(reportCase.violationAnchorMs) }
+    var currentPosMs by rememberSaveable(reportCase.sourceVideoUri) { mutableLongStateOf(reportCase.violationAnchorMs) }
     var isPlaying by remember { mutableStateOf(false) }
+    var playerDurationMs by remember(reportCase.sourceVideoUri) { mutableLongStateOf(reportCase.videoDurationMs) }
     var cropMode by remember { mutableStateOf(false) }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
@@ -268,22 +279,51 @@ private fun VideoAndTrimTab(
             if (reportCase.sourceVideoUri.isNotBlank()) {
                 setMediaItem(MediaItem.fromUri(Uri.parse(reportCase.sourceVideoUri)))
                 prepare()
+                if (currentPosMs > 0L) seekTo(currentPosMs)
             }
         }
     }
 
-    DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
+    DisposableEffect(exoPlayer, lifecycleOwner) {
+        val playerListener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val d = exoPlayer.duration
+                    if (d > 0L) playerDurationMs = d
+                }
+            }
+        }
+        val lifeObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                exoPlayer.pause()
+            }
+        }
+        exoPlayer.addListener(playerListener)
+        lifecycleOwner.lifecycle.addObserver(lifeObserver)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(lifeObserver)
+            exoPlayer.removeListener(playerListener)
+            exoPlayer.release()
+        }
     }
 
-    LaunchedEffect(exoPlayer) {
-        while (true) {
-            isPlaying = exoPlayer.isPlaying
-            val p = exoPlayer.currentPosition.coerceAtLeast(0L)
-            currentPosMs = p
+    // Only poll playback position while actively playing (eliminates idle recompositions)
+    LaunchedEffect(exoPlayer, isPlaying) {
+        while (isPlaying) {
+            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             delay(150L)
         }
     }
+
+    val effectiveDurationMs = max(
+        playerDurationMs.takeIf { it > 0L } ?: 0L,
+        reportCase.videoDurationMs
+    ).coerceAtLeast(2000L)
 
     Column(
         modifier = Modifier
@@ -425,10 +465,14 @@ private fun VideoAndTrimTab(
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedButton(onClick = {
-                exoPlayer.seekTo((exoPlayer.currentPosition - 5000L).coerceAtLeast(0L))
+                val target = (exoPlayer.currentPosition - 5000L).coerceAtLeast(0L)
+                exoPlayer.seekTo(target)
+                currentPosMs = target
             }) { Text("-5s") }
             OutlinedButton(onClick = {
-                exoPlayer.seekTo((exoPlayer.currentPosition - 500L).coerceAtLeast(0L))
+                val target = (exoPlayer.currentPosition - 500L).coerceAtLeast(0L)
+                exoPlayer.seekTo(target)
+                currentPosMs = target
             }) { Text("-0.5s") }
             Button(onClick = {
                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
@@ -436,10 +480,14 @@ private fun VideoAndTrimTab(
                 Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null)
             }
             OutlinedButton(onClick = {
-                exoPlayer.seekTo((exoPlayer.currentPosition + 500L).coerceAtMost(reportCase.videoDurationMs.coerceAtLeast(1000L)))
+                val target = (exoPlayer.currentPosition + 500L).coerceAtMost(effectiveDurationMs)
+                exoPlayer.seekTo(target)
+                currentPosMs = target
             }) { Text("+0.5s") }
             OutlinedButton(onClick = {
-                exoPlayer.seekTo((exoPlayer.currentPosition + 5000L).coerceAtMost(reportCase.videoDurationMs.coerceAtLeast(1000L)))
+                val target = (exoPlayer.currentPosition + 5000L).coerceAtMost(effectiveDurationMs)
+                exoPlayer.seekTo(target)
+                currentPosMs = target
             }) { Text("+5s") }
         }
 
@@ -526,10 +574,13 @@ private fun VideoAndTrimTab(
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val safeDuration = max(reportCase.videoDurationMs, 2000L).toFloat()
-                val startVal = reportCase.trimStartMs.toFloat().coerceIn(0f, safeDuration - 1000f)
-                val endVal = reportCase.trimEndMs.toFloat().coerceIn(startVal + 1000f, safeDuration)
-                val clipDurationMs = (endVal - startVal).toLong()
+                val safeDuration = effectiveDurationMs.toFloat()
+                val persistedStart = reportCase.trimStartMs.toFloat().coerceIn(0f, (safeDuration - 1000f).coerceAtLeast(0f))
+                val persistedEnd = reportCase.trimEndMs.toFloat().coerceIn(persistedStart + 1000f, safeDuration)
+                var sliderRange by remember(persistedStart, persistedEnd, safeDuration) {
+                    mutableStateOf(persistedStart..persistedEnd)
+                }
+                val clipDurationMs = (sliderRange.endInclusive - sliderRange.start).toLong().coerceAtLeast(1000L)
                 val estBytes = VideoTrimmerEngine.estimateFileSizeBytes(clipDurationMs, state.profile.targetMaxVideoSizeMb)
                 val estMb = estBytes / (1024.0 * 1024.0)
 
@@ -546,11 +597,20 @@ private fun VideoAndTrimTab(
                 }
 
                 RangeSlider(
-                    value = startVal..endVal,
+                    value = sliderRange,
                     onValueChange = { range ->
-                        val s = range.start.toLong()
-                        val e = range.endInclusive.toLong().coerceAtLeast(s + 1000L)
-                        viewModel.updateCase { it.copy(trimStartMs = s, trimEndMs = e) }
+                        val maxStart = (safeDuration - 1000f).coerceAtLeast(0f)
+                        val s = range.start.coerceIn(0f, maxStart)
+                        val e = range.endInclusive.coerceIn(s + 1000f, safeDuration)
+                        sliderRange = s..e
+                    },
+                    onValueChangeFinished = {
+                        viewModel.updateCase {
+                            it.copy(
+                                trimStartMs = sliderRange.start.toLong(),
+                                trimEndMs = sliderRange.endInclusive.toLong()
+                            )
+                        }
                     },
                     valueRange = 0f..safeDuration
                 )
@@ -559,8 +619,8 @@ private fun VideoAndTrimTab(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("起點：${viewModel.formatMs(startVal.toLong())}", style = MaterialTheme.typography.labelSmall)
-                    Text("終點：${viewModel.formatMs(endVal.toLong())}", style = MaterialTheme.typography.labelSmall)
+                    Text("起點：${viewModel.formatMs(sliderRange.start.toLong())}", style = MaterialTheme.typography.labelSmall)
+                    Text("終點：${viewModel.formatMs(sliderRange.endInclusive.toLong())}", style = MaterialTheme.typography.labelSmall)
                 }
 
                 // Quick Trim Presets
@@ -637,7 +697,11 @@ private fun PlateAndViolationTab(
 ) {
     val reportCase = state.reportCase
     var vehicleMenuExpanded by remember { mutableStateOf(false) }
-    var selectedCategory by remember { mutableStateOf(ViolationCategory.SIGNALS_AND_LANES) }
+    val initialCategory = remember(reportCase.violationItemId) {
+        ViolationCatalog.findById(reportCase.violationItemId)?.category
+            ?: ViolationCategory.SIGNALS_AND_LANES
+    }
+    var selectedCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
 
     Column(
         modifier = Modifier
@@ -898,10 +962,10 @@ private fun TimeAndLocationTab(
                 )
             ) {
                 Text(
-                    text = if (isExpired) {
-                        "⚠ 警告：此日期已超過法定 7 日檢舉期限（逾期 ${-rem} 天），送件可能會被不受理。"
-                    } else {
-                        "✓ 符合 7 日法定檢舉期限（尚餘 $rem 天可送件）"
+                    text = when {
+                        isExpired -> "⚠ 警告：此日期已超過法定 7 日檢舉期限（逾期 ${-rem} 天），送件可能會被不受理。"
+                        rem == 0L -> "⚠ 提醒：今日為 7 日法定檢舉最後期限，請於今日 23:59 前完成送件！"
+                        else -> "✓ 符合 7 日法定檢舉期限（尚餘 $rem 天可送件）"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isExpired) Color(0xFFC62828) else MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1109,9 +1173,18 @@ private fun ReviewAndSubmitTab(
 ) {
     val context = LocalContext.current
     val reportCase = state.reportCase
-    val issues = remember(reportCase) { reportCase.validateForTaichungPortal() }
+    val todayTaipei = LocalDate.now(ReportCase.TAIPEI_ZONE)
+    val nowTaipei = LocalTime.now(ReportCase.TAIPEI_ZONE)
+    val issues = remember(reportCase, state.totalPackageBytes, todayTaipei) {
+        reportCase.validateForTaichungPortal(
+            today = todayTaipei,
+            nowTime = nowTaipei,
+            totalPackageBytesOverride = state.totalPackageBytes
+        )
+    }
     val blockingIssues = issues.filter { it.isBlocking }
     val warningIssues = issues.filterNot { it.isBlocking }
+    var showBlockingWarningDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1165,8 +1238,8 @@ private fun ReviewAndSubmitTab(
                 Text("• 違規項目：${ViolationCatalog.findById(reportCase.violationItemId)?.title ?: "未選"}")
                 Text("• 事實說明：${reportCase.violationDescription.ifBlank { "未填" }}")
                 val fileCount = reportCase.totalEvidenceFileCount()
-                val mb = reportCase.exportedVideoSizeBytes / (1024.0 * 1024.0)
-                Text("• 佐證素材：$fileCount / 5 檔（剪輯影片 ${"%.2f".format(mb)} MB + ${reportCase.snapshotPaths.size} 張截圖）")
+                val totalMb = state.totalPackageBytes / (1024.0 * 1024.0)
+                Text("• 佐證素材：$fileCount / 5 檔（合計 ${"%.2f".format(totalMb)} / 100 MB：含影片與 ${reportCase.snapshotPaths.size} 張截圖）")
                 if (reportCase.portalCaseNumber.isNotBlank()) {
                     Text(
                         "• 已記錄案號：${reportCase.portalCaseNumber}（密碼：${reportCase.portalQueryPassword}）",
@@ -1190,7 +1263,13 @@ private fun ReviewAndSubmitTab(
         }
 
         Button(
-            onClick = onOpenPortal,
+            onClick = {
+                if (blockingIssues.isNotEmpty()) {
+                    showBlockingWarningDialog = true
+                } else {
+                    onOpenPortal()
+                }
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
@@ -1198,6 +1277,30 @@ private fun ReviewAndSubmitTab(
             Icon(Icons.AutoMirrored.Filled.Send, null)
             Spacer(Modifier.width(8.dp))
             Text("開啟臺中警局檢舉官網（內建一鍵帶入）", fontWeight = FontWeight.Bold)
+        }
+
+        if (showBlockingWarningDialog) {
+            AlertDialog(
+                onDismissRequest = { showBlockingWarningDialog = false },
+                title = { Text("尚有 ${blockingIssues.size} 項必填欄位未完成") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("仍可先開啟臺中官網，但送件前須補齊以下項目：", style = MaterialTheme.typography.bodySmall)
+                        blockingIssues.take(5).forEach { issue ->
+                            Text("• ${issue.field}：${issue.message}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        showBlockingWarningDialog = false
+                        onOpenPortal()
+                    }) { Text("仍然開啟官網") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBlockingWarningDialog = false }) { Text("先回去補填") }
+                }
+            )
         }
 
         OutlinedButton(

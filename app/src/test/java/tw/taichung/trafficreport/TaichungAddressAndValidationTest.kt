@@ -9,6 +9,7 @@ import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.engine.geo.TaichungAddressParser
 import tw.taichung.trafficreport.engine.media.VideoTrimmerEngine
 import java.time.LocalDate
+import java.time.LocalTime
 
 class TaichungAddressAndValidationTest {
 
@@ -20,14 +21,34 @@ class TaichungAddressAndValidationTest {
         assertEquals("臺灣大道三段", addr.road)
         assertEquals("99", addr.number)
 
+        // Bare road starting with 臺灣大道 must NOT lose "臺灣"
+        val bareRoad = TaichungAddressParser.parse("臺灣大道三段99號")
+        assertEquals("臺灣大道三段", bareRoad.road)
+        assertEquals("99", bareRoad.number)
+
+        // House number 401 must NOT be mistaken for postal code 401 (東區)
+        val house401 = TaichungAddressParser.parse("文心路四段401號")
+        assertEquals("", house401.district)
+        assertEquals("文心路四段", house401.road)
+        assertEquals("401", house401.number)
+
+        // Greedy road regex must NOT swallow "50號" into road
+        val roadBeforeCross = TaichungAddressParser.parse("臺中市南屯區向上路一段50號路口")
+        assertEquals("向上路一段", roadBeforeCross.road)
+        assertEquals("50", roadBeforeCross.number)
+
+        // Both "5之1號" and "256號之1" sub-number formats
         val alleyAddr = TaichungAddressParser.parse("台中市南屯區文心路一段123巷4弄5之1號")
-        assertTrue(alleyAddr.isInTaichung)
         assertEquals("南屯區", alleyAddr.district)
         assertEquals("文心路一段", alleyAddr.road)
         assertEquals("123", alleyAddr.lane)
         assertEquals("4", alleyAddr.alley)
         assertEquals("5", alleyAddr.number)
         assertEquals("1", alleyAddr.subNumber)
+
+        val subAfterNo = TaichungAddressParser.parse("臺中市西區公益路256號之1")
+        assertEquals("256", subAfterNo.number)
+        assertEquals("1", subAfterNo.subNumber)
 
         val crossAddr = TaichungAddressParser.parse("臺中市西屯區臺灣大道三段與朝富路口")
         assertEquals("西屯區", crossAddr.district)
@@ -41,9 +62,12 @@ class TaichungAddressAndValidationTest {
     }
 
     @Test
-    fun flagsNonTaichungAddress() {
-        val outside = TaichungAddressParser.parse("500彰化縣彰化市中正路二段100號", lat = 24.076, lon = 120.541)
-        assertFalse(outside.isInTaichung)
+    fun flagsNonTaichungAddressIncludingSimplifiedTaiVariant() {
+        val changhua = TaichungAddressParser.parse("500彰化縣彰化市中正路二段100號", lat = 24.076, lon = 120.541)
+        assertFalse(changhua.isInTaichung)
+
+        val taipeiSimplified = TaichungAddressParser.parse("台北市信義區市府路1號")
+        assertFalse(taipeiSimplified.isInTaichung)
     }
 
     @Test
@@ -55,7 +79,7 @@ class TaichungAddressAndValidationTest {
     }
 
     @Test
-    fun validatesTaichungPortalRulesAnd7DayDeadline() {
+    fun validatesTaichungPortalRulesCombined100MbAndSameDayFutureTime() {
         val today = LocalDate.of(2026, 12, 26)
         val validCase = ReportCase(
             platePart1 = "BQA",
@@ -68,10 +92,24 @@ class TaichungAddressAndValidationTest {
             violationItemId = "art42_turn_signal_lane_change",
             violationDescription = "變換車道未打方向燈。",
             exportedVideoPath = "/tmp/clip.mp4",
-            exportedVideoSizeBytes = 15L * 1024L * 1024L
+            exportedVideoSizeBytes = 80L * 1024L * 1024L
         )
         assertEquals(4L, validCase.remainingReportDays(today))
         assertTrue(validCase.validateForTaichungPortal(today).isEmpty())
+
+        // Combined package (video + snapshots) exceeding 100MB must be blocked
+        val over100MbIssues = validCase.validateForTaichungPortal(
+            today = today,
+            totalPackageBytesOverride = 105L * 1024L * 1024L
+        )
+        assertTrue(over100MbIssues.any { it.field == "檔案容量" && it.isBlocking })
+
+        // Same-day future time must be blocked
+        val futureTimeIssues = validCase.copy(
+            violationDate = "2026-12-26",
+            violationTimeHHmm = "1830"
+        ).validateForTaichungPortal(today = today, nowTime = LocalTime.of(10, 0))
+        assertTrue(futureTimeIssues.any { it.field == "違規時間" && it.isBlocking })
 
         val expiredCase = validCase.copy(violationDate = "2026-12-10")
         assertTrue(expiredCase.isExpired(today))

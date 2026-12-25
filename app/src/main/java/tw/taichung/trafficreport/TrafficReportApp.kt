@@ -32,7 +32,7 @@ class TrafficReportApp : Application() {
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
-        repository = ReportRepository(database.reportCaseDao())
+        repository = ReportRepository(database.reportCaseDao(), this)
         profileStore = ReporterProfileStore(this)
         ocrAnalyzer = VideoOcrAnalyzer(this)
         geocoderService = ReverseGeocoderService(this)

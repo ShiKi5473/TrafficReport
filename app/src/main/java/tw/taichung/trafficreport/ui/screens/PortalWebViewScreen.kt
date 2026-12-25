@@ -2,10 +2,13 @@ package tw.taichung.trafficreport.ui.screens
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -13,6 +16,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -54,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,9 +71,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import tw.taichung.trafficreport.TrafficReportApp
@@ -88,7 +98,9 @@ fun PortalWebViewScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+
     var reportCase by remember { mutableStateOf<ReportCase?>(null) }
     var profile by remember { mutableStateOf(ReporterProfile()) }
     var pageProgress by remember { mutableIntStateOf(0) }
@@ -96,6 +108,7 @@ fun PortalWebViewScreen(
     var showCopySheet by remember { mutableStateOf(false) }
     var showMarkSubmittedDialog by remember { mutableStateOf(false) }
     var showFileAttachDialog by remember { mutableStateOf(false) }
+    var singleFileOnly by remember { mutableStateOf(false) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
 
     LaunchedEffect(caseId) {
@@ -103,10 +116,53 @@ fun PortalWebViewScreen(
         profile = app.profileStore.getProfileOnce()
     }
 
-    val systemFilePicker = rememberLauncherForActivityResult(
+    // Properly forward lifecycle events and destroy WebView + cancel pending file callbacks on leave
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> webViewRef?.onPause()
+                Lifecycle.Event.ON_RESUME -> webViewRef?.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            pendingFileCallback?.onReceiveValue(null)
+            pendingFileCallback = null
+            webViewRef?.apply {
+                stopLoading()
+                webChromeClient = null
+                webViewClient = WebViewClient()
+                loadUrl("about:blank")
+                clearFormData()
+                removeAllViews()
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onBack()
+        }
+    }
+
+    val systemMultiFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        pendingFileCallback?.onReceiveValue(uris.toTypedArray())
+        pendingFileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        pendingFileCallback = null
+    }
+
+    val systemSingleFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        pendingFileCallback?.onReceiveValue(if (uri == null) null else arrayOf(uri))
         pendingFileCallback = null
     }
 
@@ -117,7 +173,7 @@ fun PortalWebViewScreen(
                     Column {
                         Text("臺中交通違規檢舉官網", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            reportCase?.fullPlate?.ifBlank { "tvrweb.police.taichung.gov.tw" } ?: "",
+                            reportCase?.fullPlate?.ifBlank { TaichungPortalConfig.PORTAL_HOST } ?: "",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -152,10 +208,23 @@ fun PortalWebViewScreen(
                     Button(
                         onClick = {
                             val currentCase = reportCase ?: return@Button
+                            val wv = webViewRef ?: return@Button
+                            // Strictly verify origin before injecting PII autofill script
+                            val currentUri = Uri.parse(wv.url.orEmpty())
+                            if (currentUri.scheme != "https" ||
+                                !currentUri.host.equals(TaichungPortalConfig.PORTAL_HOST, ignoreCase = true)
+                            ) {
+                                Toast.makeText(
+                                    context,
+                                    "目前頁面非臺中警局檢舉官網，基於隱私安全已停止自動帶入。",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                return@Button
+                            }
+
                             val js = PortalAutofillScript.buildAutofillJs(currentCase, profile)
-                            webViewRef?.evaluateJavascript(js) { rawResult ->
+                            wv.evaluateJavascript(js) { rawResult ->
                                 val msg = runCatching {
-                                    // evaluateJavascript returns a JSON-encoded string of our JSON string
                                     val unquoted = JSONObject("{\"v\":$rawResult}").getString("v")
                                     val obj = JSONObject(unquoted)
                                     val count = obj.optInt("count", 0)
@@ -220,13 +289,18 @@ fun PortalWebViewScreen(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val host = request?.url?.host.orEmpty()
-                                // Keep Taichung police domains inside WebView, open unrelated links externally
-                                if (host.endsWith("police.taichung.gov.tw") || host.endsWith("taichung.gov.tw")) {
+                                val targetUri = request?.url ?: return true
+                                val scheme = targetUri.scheme?.lowercase().orEmpty()
+                                val host = targetUri.host?.lowercase().orEmpty()
+                                // Allow ONLY HTTPS on verified Taichung government domain boundaries inside WebView
+                                val isTrustedTaichungDomain = scheme == "https" &&
+                                    (host == "taichung.gov.tw" || host.endsWith(".taichung.gov.tw"))
+                                if (isTrustedTaichungDomain) {
                                     return false
                                 }
-                                request?.url?.let { externalUri ->
-                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, externalUri)) }
+                                // Only launch external browser for http/https links; block arbitrary schemes (intent:, tel:, etc.)
+                                if (scheme == "https" || scheme == "http") {
+                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, targetUri)) }
                                 }
                                 return true
                             }
@@ -244,13 +318,16 @@ fun PortalWebViewScreen(
                             ): Boolean {
                                 pendingFileCallback?.onReceiveValue(null)
                                 pendingFileCallback = filePathCallback
-                                val cur = reportCase
-                                val hasPreparedFiles = cur != null &&
-                                    (cur.exportedVideoPath.isNotBlank() || cur.snapshotPaths.isNotEmpty())
-                                if (hasPreparedFiles) {
+                                val isSingleMode = fileChooserParams?.mode == FileChooserParams.MODE_OPEN
+                                singleFileOnly = isSingleMode
+
+                                val existingFiles = collectExistingPreparedFiles(reportCase)
+                                if (existingFiles.isNotEmpty()) {
                                     showFileAttachDialog = true
+                                } else if (isSingleMode) {
+                                    systemSingleFilePicker.launch(arrayOf("video/*", "image/*"))
                                 } else {
-                                    systemFilePicker.launch(arrayOf("video/*", "image/*"))
+                                    systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
                                 }
                                 return true
                             }
@@ -273,19 +350,13 @@ fun PortalWebViewScreen(
         }
     }
 
-    // One-tap attach prepared case evidence files to the portal <input type="file">!
+    // One-tap attach prepared case evidence files to the portal <input type="file">
     if (showFileAttachDialog) {
-        val current = reportCase
-        val preparedFiles = buildList {
-            if (current != null && current.exportedVideoPath.isNotBlank()) {
-                val f = File(current.exportedVideoPath)
-                if (f.exists()) add(f)
-            }
-            current?.snapshotPaths?.forEach { p ->
-                val f = File(p)
-                if (f.exists()) add(f)
-            }
-        }
+        val preparedFiles = collectExistingPreparedFiles(reportCase)
+            .take(TaichungPortalConfig.MAX_FILE_COUNT)
+        val totalBytes = preparedFiles.sumOf { it.length() }
+        val exceeds100Mb = totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES
+
         AlertDialog(
             onDismissRequest = {
                 showFileAttachDialog = false
@@ -295,29 +366,68 @@ fun PortalWebViewScreen(
             title = { Text("選擇要上傳的檢舉佐證檔案") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("已為您備妥本案剪輯影片與截圖（共 ${preparedFiles.size} 個檔案）：")
+                    Text(
+                        if (singleFileOnly) {
+                            "此上傳欄每次接受 1 個檔案，請點選要帶入的素材："
+                        } else {
+                            "已備妥本案素材（共 ${preparedFiles.size} / 5 檔，合計 ${"%.2f".format(totalBytes / (1024.0 * 1024.0))} MB）："
+                        }
+                    )
+                    if (exceeds100Mb) {
+                        Text(
+                            "⚠ 合計超過臺中 100MB 上限，請先返回降低影片容量或移除部分截圖！",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     preparedFiles.forEach { file ->
-                        Text("• ${file.name} (${"%.1f".format(file.length() / (1024.0 * 1024.0))} MB)", style = MaterialTheme.typography.bodySmall)
+                        val sizeMb = "%.2f".format(file.length() / (1024.0 * 1024.0))
+                        if (singleFileOnly) {
+                            OutlinedButton(
+                                onClick = {
+                                    showFileAttachDialog = false
+                                    val authority = "${context.packageName}.fileprovider"
+                                    val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrNull()
+                                    pendingFileCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+                                    pendingFileCallback = null
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("${file.name} ($sizeMb MB)", maxLines = 1)
+                            }
+                        } else {
+                            Text("• ${file.name} ($sizeMb MB)", style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    showFileAttachDialog = false
-                    val authority = "${context.packageName}.fileprovider"
-                    val uris = preparedFiles.mapNotNull { f ->
-                        runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()
-                    }.toTypedArray()
-                    pendingFileCallback?.onReceiveValue(uris)
-                    pendingFileCallback = null
-                }) {
-                    Text("一鍵帶入全部本案素材")
+                if (!singleFileOnly) {
+                    Button(
+                        enabled = !exceeds100Mb && preparedFiles.isNotEmpty(),
+                        onClick = {
+                            showFileAttachDialog = false
+                            val authority = "${context.packageName}.fileprovider"
+                            val uris = preparedFiles.mapNotNull { f ->
+                                runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()
+                            }.toTypedArray()
+                            pendingFileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris)
+                            pendingFileCallback = null
+                        }
+                    ) {
+                        Text("一鍵帶入全部本案素材")
+                    }
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
                     showFileAttachDialog = false
-                    systemFilePicker.launch(arrayOf("video/*", "image/*"))
+                    if (singleFileOnly) {
+                        systemSingleFilePicker.launch(arrayOf("video/*", "image/*"))
+                    } else {
+                        systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
+                    }
                 }) {
                     Text("改從系統相簿挑選")
                 }
@@ -325,27 +435,38 @@ fun PortalWebViewScreen(
         )
     }
 
-    // Quick copy bottom sheet for effortless manual fallback
+    // Quick copy bottom sheet (masks National ID on screen & marks PII copies EXTRA_IS_SENSITIVE)
     if (showCopySheet && reportCase != null) {
         val c = reportCase!!
         val vTitle = ViolationCatalog.findById(c.violationItemId)?.title.orEmpty()
+        data class CopyField(
+            val label: String,
+            val value: String,
+            val displayValue: String = value,
+            val isSensitive: Boolean = false
+        )
+        val maskedId = if (profile.nationalId.length >= 6) {
+            profile.nationalId.take(3) + "****" + profile.nationalId.takeLast(3)
+        } else {
+            profile.nationalId
+        }
         val copyItems = listOf(
-            "車牌前段 (車牌1)" to c.platePart1,
-            "車牌後段 (車牌2)" to c.platePart2,
-            "完整車牌" to c.fullPlate,
-            "違規日期" to c.violationDate,
-            "違規時間 (HHmm)" to c.violationTimeHHmm,
-            "行政區" to c.district,
-            "路段" to c.road,
-            "門牌/路口備註" to c.locationNote.ifBlank { c.crossRoad.ifBlank { c.number } },
-            "違規項目" to vTitle,
-            "違規事實說明" to c.violationDescription,
-            "檢舉人姓名" to profile.fullName,
-            "身分證字號" to profile.nationalId,
-            "聯絡電話" to profile.phone,
-            "Email" to profile.email,
-            "通訊地址" to profile.address
-        ).filter { it.second.isNotBlank() }
+            CopyField("車牌前段 (車牌1)", c.platePart1),
+            CopyField("車牌後段 (車牌2)", c.platePart2),
+            CopyField("完整車牌", c.fullPlate),
+            CopyField("違規日期", c.violationDate),
+            CopyField("違規時間 (HHmm)", c.violationTimeHHmm),
+            CopyField("行政區", c.district),
+            CopyField("路段", c.road),
+            CopyField("門牌/路口備註", c.locationNote.ifBlank { c.crossRoad.ifBlank { c.number } }),
+            CopyField("違規項目", vTitle),
+            CopyField("違規事實說明", c.violationDescription),
+            CopyField("檢舉人姓名", profile.fullName, isSensitive = true),
+            CopyField("身分證字號", profile.nationalId, displayValue = maskedId, isSensitive = true),
+            CopyField("聯絡電話", profile.phone, isSensitive = true),
+            CopyField("Email", profile.email, isSensitive = true),
+            CopyField("通訊地址", profile.address, isSensitive = true)
+        ).filter { it.value.isNotBlank() }
 
         ModalBottomSheet(onDismissRequest = { showCopySheet = false }) {
             Column(
@@ -360,10 +481,10 @@ fun PortalWebViewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    copyItems.forEach { (label, value) ->
+                    copyItems.forEach { item ->
                         AssistChip(
-                            onClick = { copyToClipboard(context, label, value) },
-                            label = { Text("$label：${value.take(18)}") }
+                            onClick = { copyToClipboard(context, item.label, item.value, item.isSensitive) },
+                            label = { Text("${item.label}：${item.displayValue.take(18)}") }
                         )
                     }
                 }
@@ -393,6 +514,10 @@ fun PortalWebViewScreen(
                         onValueChange = { queryPwd = it },
                         label = { Text("查詢密碼 (選填)") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Ascii
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -423,8 +548,35 @@ fun PortalWebViewScreen(
     }
 }
 
-private fun copyToClipboard(context: Context, label: String, text: String) {
+private fun collectExistingPreparedFiles(reportCase: ReportCase?): List<File> {
+    if (reportCase == null) return emptyList()
+    return buildList {
+        if (reportCase.exportedVideoPath.isNotBlank()) {
+            val f = File(reportCase.exportedVideoPath)
+            if (f.exists() && f.length() > 0L) add(f)
+        }
+        reportCase.snapshotPaths.forEach { p ->
+            if (p.isNotBlank()) {
+                val f = File(p)
+                if (f.exists() && f.length() > 0L) add(f)
+            }
+        }
+    }
+}
+
+private fun copyToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+    isSensitive: Boolean = false
+) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    cm.setPrimaryClip(clip)
     Toast.makeText(context, "已複製 $label", Toast.LENGTH_SHORT).show()
 }

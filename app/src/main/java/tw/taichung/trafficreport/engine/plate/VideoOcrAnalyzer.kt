@@ -25,7 +25,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 data class FrameOcrResult(
-    val timestamp: ExtractedTimestamp? = null,
+    val timestampAtAnchor: ExtractedTimestamp? = null,
     val watermarkGps: GpsTrackPoint? = null,
     val plateCandidates: List<PlateCandidate> = emptyList(),
     val rawWatermarkText: String = ""
@@ -33,8 +33,8 @@ data class FrameOcrResult(
 
 /**
  * On-device ML Kit OCR analyzer for dashcam frames.
- * - Extracts timestamp & GPS overlays from top/bottom watermark strips
- * - Runs multi-ROI plate detection (full frame + road center/lower crops)
+ * - Reads exact anchor-frame watermark (OPTION_CLOSEST) to prevent keyframe timestamp drift
+ * - Runs multi-ROI plate detection (full road band + center focus crop) with strict Bitmap recycling
  * - Supports user-drawn custom zoom crop OCR for distant license plates
  */
 class VideoOcrAnalyzer(private val context: Context) {
@@ -43,34 +43,60 @@ class VideoOcrAnalyzer(private val context: Context) {
 
     suspend fun analyzeVideoSamples(
         videoUri: Uri,
+        anchorMs: Long,
         sampleTimesMs: List<Long>,
         cacheDir: File
     ): FrameOcrResult = withContext(Dispatchers.Default) {
+        pruneOldPlateCrops(cacheDir)
         val retriever = MediaMetadataRetriever()
         val allPlates = mutableListOf<PlateCandidate>()
-        var bestTimestamp: ExtractedTimestamp? = null
+        var exactAnchorTimestamp: ExtractedTimestamp? = null
         var bestWatermarkGps: GpsTrackPoint? = null
         val watermarkTexts = mutableListOf<String>()
 
         try {
             retriever.setDataSource(context, videoUri)
-            for (timeMs in sampleTimesMs.distinct().take(6)) {
+
+            // 1. Exact anchor frame (OPTION_CLOSEST) for accurate watermark timestamp & GPS without keyframe drift
+            val anchorFrame = retriever.getFrameAtTime(
+                anchorMs * 1000L,
+                MediaMetadataRetriever.OPTION_CLOSEST
+            ) ?: retriever.getFrameAtTime(
+                anchorMs * 1000L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            )
+            if (anchorFrame != null) {
+                try {
+                    val wmText = readWatermarkStrips(anchorFrame)
+                    if (wmText.isNotBlank()) watermarkTexts += wmText
+                    exactAnchorTimestamp = TimestampOcrParser.parseTimestampFromOcr(wmText)
+                    TimestampOcrParser.parseCoordinateFromText(wmText)?.let { (lat, lon) ->
+                        bestWatermarkGps = GpsTrackPoint(
+                            timestampOffsetMs = anchorMs,
+                            latitude = lat,
+                            longitude = lon,
+                            source = "影片浮水印座標 OCR"
+                        )
+                    }
+                    allPlates += detectPlatesInFrame(anchorFrame, anchorMs, cacheDir)
+                } finally {
+                    anchorFrame.recycle()
+                }
+            }
+
+            // 2. Sample additional nearby frames for multi-frame plate voting (fast keyframe seek)
+            for (timeMs in sampleTimesMs.distinct().filterNot { it == anchorMs }.take(5)) {
                 val frame = retriever.getFrameAtTime(
                     timeMs * 1000L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                 ) ?: continue
-
                 try {
-                    // 1. Watermark strips (top 16% and bottom 18% where dashcams print date/time/GPS)
-                    if (bestTimestamp == null || bestWatermarkGps == null) {
+                    if (exactAnchorTimestamp == null || bestWatermarkGps == null) {
                         val wmText = readWatermarkStrips(frame)
                         if (wmText.isNotBlank()) watermarkTexts += wmText
-                        if (bestTimestamp == null) {
+                        if (exactAnchorTimestamp == null) {
                             TimestampOcrParser.parseTimestampFromOcr(wmText)?.let { ts ->
-                                // Adjust watermark timestamp back to video t=0 or keep exact anchor time
-                                bestTimestamp = ts.copy(
-                                    dateTime = ts.dateTime.minusNanos(timeMs * 1_000_000L)
-                                )
+                                exactAnchorTimestamp = ts
                             }
                         }
                         if (bestWatermarkGps == null) {
@@ -84,8 +110,6 @@ class VideoOcrAnalyzer(private val context: Context) {
                             }
                         }
                     }
-
-                    // 2. License plates in the road region (avoiding sky/hood watermarks)
                     allPlates += detectPlatesInFrame(frame, timeMs, cacheDir)
                 } finally {
                     frame.recycle()
@@ -95,18 +119,17 @@ class VideoOcrAnalyzer(private val context: Context) {
             runCatching { retriever.release() }
         }
 
-        val mergedPlates = mergeAndRankCandidates(allPlates)
         FrameOcrResult(
-            timestamp = bestTimestamp,
+            timestampAtAnchor = exactAnchorTimestamp,
             watermarkGps = bestWatermarkGps,
-            plateCandidates = mergedPlates,
+            plateCandidates = mergeAndRankCandidates(allPlates),
             rawWatermarkText = watermarkTexts.joinToString("\n")
         )
     }
 
     /**
      * Runs zoomed, contrast-enhanced OCR on a user-selected crop region (normalized 0f..1f)
-     * at a specific video timestamp. Ideal for reading small/distant plates!
+     * at a specific video timestamp. Safely normalizes inverted drag coordinates.
      */
     suspend fun recognizePlatesInCustomCrop(
         videoUri: Uri,
@@ -126,19 +149,28 @@ class VideoOcrAnalyzer(private val context: Context) {
             ) ?: return@withContext emptyList()
 
             try {
-                val left = (normalizedCrop.left.coerceIn(0f, 0.95f) * frame.width).toInt()
-                val top = (normalizedCrop.top.coerceIn(0f, 0.95f) * frame.height).toInt()
-                val right = (normalizedCrop.right.coerceIn(0.05f, 1f) * frame.width).toInt()
-                val bottom = (normalizedCrop.bottom.coerceIn(0.05f, 1f) * frame.height).toInt()
-                val w = (right - left).coerceAtLeast(32).coerceAtMost(frame.width - left)
-                val h = (bottom - top).coerceAtLeast(24).coerceAtMost(frame.height - top)
+                val normLeft = minOf(normalizedCrop.left, normalizedCrop.right).coerceIn(0f, 0.95f)
+                val normRight = maxOf(normalizedCrop.left, normalizedCrop.right).coerceIn(0.05f, 1f)
+                val normTop = minOf(normalizedCrop.top, normalizedCrop.bottom).coerceIn(0f, 0.95f)
+                val normBottom = maxOf(normalizedCrop.top, normalizedCrop.bottom).coerceIn(0.05f, 1f)
+
+                val left = (normLeft * frame.width).toInt().coerceIn(0, (frame.width - 1).coerceAtLeast(0))
+                val top = (normTop * frame.height).toInt().coerceIn(0, (frame.height - 1).coerceAtLeast(0))
+                val right = (normRight * frame.width).toInt().coerceIn(left + 1, frame.width)
+                val bottom = (normBottom * frame.height).toInt().coerceIn(top + 1, frame.height)
+                val w = (right - left).coerceAtLeast(1)
+                val h = (bottom - top).coerceAtLeast(1)
 
                 val cropped = Bitmap.createBitmap(frame, left, top, w, h)
-                val enhanced = upscaleAndEnhance(cropped, scaleFactor = 2.5f)
-                val cropFile = savePreviewCrop(cropped, cacheDir, "crop_${timeMs}")
                 try {
+                    val cropFile = savePreviewCrop(cropped, cacheDir, "crop_${timeMs}")
                     val resultNormal = recognizeText(cropped)
-                    val resultEnhanced = recognizeText(enhanced)
+                    val enhanced = upscaleAndEnhance(cropped, scaleFactor = 2.5f)
+                    val resultEnhanced = try {
+                        recognizeText(enhanced)
+                    } finally {
+                        enhanced.recycle()
+                    }
                     val combinedText = buildString {
                         appendLine(resultNormal.text)
                         appendLine(resultEnhanced.text)
@@ -150,7 +182,6 @@ class VideoOcrAnalyzer(private val context: Context) {
                     )
                 } finally {
                     cropped.recycle()
-                    enhanced.recycle()
                 }
             } finally {
                 frame.recycle()
@@ -161,7 +192,7 @@ class VideoOcrAnalyzer(private val context: Context) {
     }
 
     /**
-     * Extracts exact watermark timestamp & GPS at a single frame (e.g. when user jumps to violation moment).
+     * Extracts exact watermark timestamp & GPS at a single frame.
      */
     suspend fun readWatermarkAtTime(videoUri: Uri, timeMs: Long): Pair<ExtractedTimestamp?, GpsTrackPoint?> =
         withContext(Dispatchers.Default) {
@@ -188,20 +219,24 @@ class VideoOcrAnalyzer(private val context: Context) {
         }
 
     private suspend fun readWatermarkStrips(frame: Bitmap): String {
+        if (frame.width < 2 || frame.height < 2) return ""
         val sb = StringBuilder()
-        val topH = (frame.height * 0.16f).toInt().coerceAtLeast(32).coerceAtMost(frame.height)
-        val botStart = (frame.height * 0.80f).toInt().coerceAtLeast(0)
-        val botH = (frame.height - botStart).coerceAtLeast(32).coerceAtMost(frame.height)
-
+        val topH = (frame.height * 0.16f).toInt().coerceIn(1, frame.height)
         val topStrip = Bitmap.createBitmap(frame, 0, 0, frame.width, topH)
-        val botStrip = Bitmap.createBitmap(frame, 0, botStart, frame.width, botH)
         try {
             val topRes = recognizeText(topStrip)
             if (topRes.text.isNotBlank()) sb.appendLine(topRes.text)
+        } finally {
+            topStrip.recycle()
+        }
+
+        val botH = (frame.height * 0.20f).toInt().coerceIn(1, frame.height)
+        val botStart = (frame.height - botH).coerceAtLeast(0)
+        val botStrip = Bitmap.createBitmap(frame, 0, botStart, frame.width, botH)
+        try {
             val botRes = recognizeText(botStrip)
             if (botRes.text.isNotBlank()) sb.appendLine(botRes.text)
         } finally {
-            topStrip.recycle()
             botStrip.recycle()
         }
         return sb.toString()
@@ -212,9 +247,9 @@ class VideoOcrAnalyzer(private val context: Context) {
         timeMs: Long,
         cacheDir: File
     ): List<PlateCandidate> {
+        if (frame.width < 32 || frame.height < 32) return emptyList()
         val found = mutableListOf<PlateCandidate>()
 
-        // Define 2 smart road ROIs: full road band (22%..84% Y) + center focus zoom (32%..78% Y, 20%..80% X)
         val rois = listOf(
             Rect(
                 0,
@@ -231,31 +266,48 @@ class VideoOcrAnalyzer(private val context: Context) {
         )
 
         for ((roiIdx, roi) in rois.withIndex()) {
-            val w = (roi.width()).coerceAtLeast(32)
-            val h = (roi.height()).coerceAtLeast(32)
-            val roiBmp = Bitmap.createBitmap(frame, roi.left, roi.top, w, h)
-            val ocrInput = if (roiIdx == 1 && w < 1400) upscaleAndEnhance(roiBmp, 1.5f) else roiBmp
+            val l = roi.left.coerceIn(0, frame.width - 1)
+            val t = roi.top.coerceIn(0, frame.height - 1)
+            val w = roi.width().coerceIn(1, frame.width - l)
+            val h = roi.height().coerceIn(1, frame.height - t)
+            val roiBmp = Bitmap.createBitmap(frame, l, t, w, h)
             try {
-                val visionText = recognizeText(ocrInput)
-                // Inspect individual text blocks & lines so we can crop each candidate plate cleanly
-                for (block in visionText.textBlocks) {
-                    val blockCandidates = TaiwanPlateParser.extractCandidates(block.text, timeMs)
-                    if (blockCandidates.isNotEmpty()) {
-                        val previewPath = block.boundingBox?.let { box ->
-                            cropPlatePreviewFromOcrBox(ocrInput, box, cacheDir, "p_${timeMs}_${roiIdx}")
-                        }
-                        found += blockCandidates.map { it.copy(cropPreviewPath = previewPath) }
+                if (roiIdx == 1 && w < 1400) {
+                    val enhanced = upscaleAndEnhance(roiBmp, 1.5f)
+                    try {
+                        collectPlatesFromBitmap(enhanced, timeMs, roiIdx, cacheDir, found)
+                    } finally {
+                        enhanced.recycle()
                     }
+                } else {
+                    collectPlatesFromBitmap(roiBmp, timeMs, roiIdx, cacheDir, found)
                 }
-                // Also run full ROI text in case characters were split across adjacent blocks
-                found += TaiwanPlateParser.extractCandidates(visionText.text, timeMs)
             } finally {
-                if (ocrInput !== roiBmp) ocrInput.recycle()
                 roiBmp.recycle()
             }
         }
 
         return found
+    }
+
+    private suspend fun collectPlatesFromBitmap(
+        bitmap: Bitmap,
+        timeMs: Long,
+        roiIdx: Int,
+        cacheDir: File,
+        out: MutableList<PlateCandidate>
+    ) {
+        val visionText = recognizeText(bitmap)
+        for (block in visionText.textBlocks) {
+            val blockCandidates = TaiwanPlateParser.extractCandidates(block.text, timeMs)
+            if (blockCandidates.isNotEmpty()) {
+                val previewPath = block.boundingBox?.let { box ->
+                    cropPlatePreviewFromOcrBox(bitmap, box, cacheDir, "p_${timeMs}_${roiIdx}")
+                }
+                out += blockCandidates.map { it.copy(cropPreviewPath = previewPath) }
+            }
+        }
+        out += TaiwanPlateParser.extractCandidates(visionText.text, timeMs)
     }
 
     private fun cropPlatePreviewFromOcrBox(
@@ -292,28 +344,48 @@ class VideoOcrAnalyzer(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun pruneOldPlateCrops(cacheDir: File) {
+        runCatching {
+            val dir = File(cacheDir, "plate_crops")
+            if (!dir.exists()) return
+            val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+            if (files.size > 60) {
+                files.drop(40).forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
     private fun upscaleAndEnhance(src: Bitmap, scaleFactor: Float): Bitmap {
-        val targetW = (src.width * scaleFactor).toInt().coerceAtMost(2400)
-        val targetH = (src.height * scaleFactor).toInt().coerceAtMost(1600)
+        // Uniform aspect-preserving scale factor within safe max dimensions
+        val uniformScale = minOf(
+            scaleFactor,
+            2400f / src.width.coerceAtLeast(1),
+            1600f / src.height.coerceAtLeast(1)
+        ).coerceAtLeast(0.1f)
+        val targetW = (src.width * uniformScale).toInt().coerceAtLeast(1)
+        val targetH = (src.height * uniformScale).toInt().coerceAtLeast(1)
+
         val scaled = Bitmap.createScaledBitmap(src, targetW, targetH, true)
-        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        // Mild contrast boost to help ML Kit distinguish plate digits in glare or night shots
-        val contrast = 1.25f
-        val translate = (-0.5f * contrast + 0.5f) * 255f
-        val cm = ColorMatrix(
-            floatArrayOf(
-                contrast, 0f, 0f, 0f, translate,
-                0f, contrast, 0f, 0f, translate,
-                0f, 0f, contrast, 0f, translate,
-                0f, 0f, 0f, 1f, 0f
+        try {
+            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val contrast = 1.25f
+            val translate = (-0.5f * contrast + 0.5f) * 255f
+            val cm = ColorMatrix(
+                floatArrayOf(
+                    contrast, 0f, 0f, 0f, translate,
+                    0f, contrast, 0f, 0f, translate,
+                    0f, 0f, contrast, 0f, translate,
+                    0f, 0f, 0f, 1f, 0f
+                )
             )
-        )
-        paint.colorFilter = ColorMatrixColorFilter(cm)
-        canvas.drawBitmap(scaled, 0f, 0f, paint)
-        if (scaled !== src) scaled.recycle()
-        return out
+            paint.colorFilter = ColorMatrixColorFilter(cm)
+            canvas.drawBitmap(scaled, 0f, 0f, paint)
+            return out
+        } finally {
+            if (scaled !== src) scaled.recycle()
+        }
     }
 
     private suspend fun recognizeText(bitmap: Bitmap): Text {
@@ -321,9 +393,6 @@ class VideoOcrAnalyzer(private val context: Context) {
         return recognizer.process(image).await()
     }
 
-    /**
-     * Multi-frame voting: plates observed cleanly across multiple frames get a confidence boost!
-     */
     private fun mergeAndRankCandidates(all: List<PlateCandidate>): List<PlateCandidate> {
         if (all.isEmpty()) return emptyList()
         return all.groupBy { it.fullPlate }

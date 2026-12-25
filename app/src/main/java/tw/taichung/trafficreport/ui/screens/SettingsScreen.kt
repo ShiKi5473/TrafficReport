@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -36,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.ui.viewmodel.SettingsViewModel
@@ -51,10 +53,10 @@ fun SettingsScreen(
     val profile = state.profile
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(state.isSavedToast) {
-        if (state.isSavedToast) {
-            snackbarHostState.showSnackbar("設定已加密儲存至本機！")
-        }
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.dismissSnackbar()
     }
 
     val idNotBlank = profile.nationalId.isNotBlank()
@@ -101,7 +103,7 @@ fun SettingsScreen(
 
             OutlinedTextField(
                 value = profile.fullName,
-                onValueChange = { v -> viewModel.updateDraft { it.copy(fullName = v) } },
+                onValueChange = { v -> viewModel.updatePiiDraft { it.copy(fullName = v) } },
                 label = { Text("真實姓名") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -109,7 +111,7 @@ fun SettingsScreen(
 
             OutlinedTextField(
                 value = profile.nationalId,
-                onValueChange = { v -> viewModel.updateDraft { it.copy(nationalId = v.uppercase()) } },
+                onValueChange = { v -> viewModel.updatePiiDraft { it.copy(nationalId = v.uppercase().take(10)) } },
                 label = { Text("身分證字號 / 居留證號 (例：A123456789)") },
                 isError = !idValid,
                 supportingText = {
@@ -117,29 +119,38 @@ fun SettingsScreen(
                         Text("格式或檢查碼不正確，請確認 10 碼身分證字號")
                     }
                 },
+                keyboardOptions = KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    keyboardType = KeyboardType.Ascii
+                ),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
             OutlinedTextField(
                 value = profile.phone,
-                onValueChange = { v -> viewModel.updateDraft { it.copy(phone = v) } },
+                onValueChange = { v -> viewModel.updatePiiDraft { it.copy(phone = v) } },
                 label = { Text("聯絡電話 / 手機") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
             OutlinedTextField(
                 value = profile.email,
-                onValueChange = { v -> viewModel.updateDraft { it.copy(email = v) } },
+                onValueChange = { v -> viewModel.updatePiiDraft { it.copy(email = v) } },
                 label = { Text("電子郵件 (接收警方處理結果通知)") },
+                keyboardOptions = KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    keyboardType = KeyboardType.Email
+                ),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
 
             OutlinedTextField(
                 value = profile.address,
-                onValueChange = { v -> viewModel.updateDraft { it.copy(address = v) } },
+                onValueChange = { v -> viewModel.updatePiiDraft { it.copy(address = v) } },
                 label = { Text("通訊地址") },
                 modifier = Modifier.fillMaxWidth()
             )
@@ -148,14 +159,15 @@ fun SettingsScreen(
             Text("智慧剪輯預設參數", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
 
             Column {
+                val padVal = profile.defaultTrimPaddingSeconds.coerceIn(5, 30)
                 Text(
-                    "違規時刻前後自動保留秒數：前後 ${profile.defaultTrimPaddingSeconds} 秒（共 ${profile.defaultTrimPaddingSeconds * 2} 秒）",
+                    "違規時刻前後自動保留秒數：前後 $padVal 秒（共 ${padVal * 2} 秒）",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Slider(
-                    value = profile.defaultTrimPaddingSeconds.toFloat(),
+                    value = padVal.toFloat(),
                     onValueChange = { v ->
-                        viewModel.updateDraft { it.copy(defaultTrimPaddingSeconds = v.roundToInt()) }
+                        viewModel.updatePreferenceDraft { it.copy(defaultTrimPaddingSeconds = v.roundToInt()) }
                     },
                     valueRange = 5f..30f,
                     steps = 4
@@ -163,14 +175,15 @@ fun SettingsScreen(
             }
 
             Column {
+                val mbVal = profile.targetMaxVideoSizeMb.coerceIn(20, 85)
                 Text(
-                    "單支影片壓縮容量上限：${profile.targetMaxVideoSizeMb} MB（臺中總上限 100 MB）",
+                    "單支影片壓縮容量上限：$mbVal MB（臺中總上限 100 MB）",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Slider(
-                    value = profile.targetMaxVideoSizeMb.toFloat(),
+                    value = mbVal.toFloat(),
                     onValueChange = { v ->
-                        viewModel.updateDraft { it.copy(targetMaxVideoSizeMb = v.roundToInt()) }
+                        viewModel.updatePreferenceDraft { it.copy(targetMaxVideoSizeMb = v.roundToInt()) }
                     },
                     valueRange = 20f..85f,
                     steps = 12

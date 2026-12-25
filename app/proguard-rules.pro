@@ -1,14 +1,15 @@
-# Keep Room entities & DAOs
+# Keep Room database & entities
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *
 -dontwarn androidx.room.paging.**
 
-# Keep ML Kit & Media3 classes
--keep class com.google.mlkit.** { *; }
--dontwarn com.google.mlkit.**
--keep class androidx.media3.** { *; }
+# Keep persisted domain enum names used in Room SQLite columns
+-keepclassmembers enum tw.taichung.trafficreport.data.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
-# Keep JS interface if any
+# Keep JS interface annotations if used
 -keepattributes *Annotation*
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

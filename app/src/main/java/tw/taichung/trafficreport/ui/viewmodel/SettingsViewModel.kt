@@ -13,7 +13,8 @@ import tw.taichung.trafficreport.data.model.ReporterProfile
 
 data class SettingsUiState(
     val profile: ReporterProfile = ReporterProfile(),
-    val isSavedToast: Boolean = false
+    val piiEdited: Boolean = false,
+    val snackbarMessage: String? = null
 )
 
 class SettingsViewModel(private val app: TrafficReportApp) : ViewModel() {
@@ -23,37 +24,58 @@ class SettingsViewModel(private val app: TrafficReportApp) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            app.profileStore.profileFlow.collect { loaded ->
-                _uiState.update { it.copy(profile = loaded) }
-            }
+            val loaded = app.profileStore.getProfileOnce()
+            _uiState.update { it.copy(profile = loaded, piiEdited = false) }
         }
     }
 
-    fun updateDraft(transform: (ReporterProfile) -> ReporterProfile) {
-        _uiState.update { it.copy(profile = transform(it.profile), isSavedToast = false) }
+    fun updatePiiDraft(transform: (ReporterProfile) -> ReporterProfile) {
+        _uiState.update { it.copy(profile = transform(it.profile), piiEdited = true) }
+    }
+
+    fun updatePreferenceDraft(transform: (ReporterProfile) -> ReporterProfile) {
+        _uiState.update { it.copy(profile = transform(it.profile)) }
+    }
+
+    fun dismissSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
     }
 
     fun save() {
+        val current = _uiState.value
         viewModelScope.launch {
-            app.profileStore.saveProfile(_uiState.value.profile)
-            _uiState.update { it.copy(isSavedToast = true) }
+            val result = runCatching {
+                app.profileStore.saveProfile(current.profile, overwritePii = current.piiEdited)
+            }
+            _uiState.update {
+                if (result.isSuccess) {
+                    it.copy(piiEdited = false, snackbarMessage = "設定已加密儲存至本機！")
+                } else {
+                    it.copy(snackbarMessage = "儲存失敗：${result.exceptionOrNull()?.message ?: "Keystore 錯誤"}")
+                }
+            }
         }
     }
 
     fun clearPii() {
         viewModelScope.launch {
-            app.profileStore.clearPersonalInfo()
+            val result = runCatching { app.profileStore.clearPersonalInfo() }
             _uiState.update {
-                it.copy(
-                    profile = it.profile.copy(
-                        fullName = "",
-                        nationalId = "",
-                        phone = "",
-                        email = "",
-                        address = ""
-                    ),
-                    isSavedToast = true
-                )
+                if (result.isSuccess) {
+                    it.copy(
+                        profile = it.profile.copy(
+                            fullName = "",
+                            nationalId = "",
+                            phone = "",
+                            email = "",
+                            address = ""
+                        ),
+                        piiEdited = false,
+                        snackbarMessage = "已清除本機儲存的檢舉人個資"
+                    )
+                } else {
+                    it.copy(snackbarMessage = "清除個資失敗，請重試")
+                }
             }
         }
     }

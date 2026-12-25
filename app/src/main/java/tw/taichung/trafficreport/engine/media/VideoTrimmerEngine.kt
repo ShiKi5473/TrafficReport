@@ -2,6 +2,8 @@ package tw.taichung.trafficreport.engine.media
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -15,8 +17,6 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -46,40 +46,47 @@ class VideoTrimmerEngine(private val context: Context) {
         outputFile: File,
         targetMaxSizeMb: Int = 45,
         onProgress: (Float) -> Unit = {}
-    ): TrimExportResult = withContext(Dispatchers.Main) {
+    ): TrimExportResult {
         val safeStart = startMs.coerceAtLeast(0L)
         val safeEnd = endMs.coerceAtLeast(safeStart + 1000L)
-        val durationMs = safeEnd - safeStart
+        val requestedDurationMs = safeEnd - safeStart
+        val targetBitrateBps = computeTargetVideoBitrateBps(requestedDurationMs, targetMaxSizeMb)
 
-        val targetBitrateBps = computeTargetVideoBitrateBps(durationMs, targetMaxSizeMb)
-        outputFile.parentFile?.mkdirs()
-        if (outputFile.exists()) outputFile.delete()
+        withContext(Dispatchers.IO) {
+            outputFile.parentFile?.mkdirs()
+            if (outputFile.exists()) outputFile.delete()
+        }
 
-        val clippingConfig = MediaItem.ClippingConfiguration.Builder()
-            .setStartPositionMs(safeStart)
-            .setEndPositionMs(safeEnd)
-            .build()
+        val exportResult = withContext(Dispatchers.Main) {
+            val clippingConfig = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(safeStart)
+                .setEndPositionMs(safeEnd)
+                .build()
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(sourceUri)
-            .setClippingConfiguration(clippingConfig)
-            .build()
+            val mediaItem = MediaItem.Builder()
+                .setUri(sourceUri)
+                .setClippingConfiguration(clippingConfig)
+                .build()
 
-        val editedMediaItem = EditedMediaItem.Builder(mediaItem).build()
+            val editedMediaItem = EditedMediaItem.Builder(mediaItem).build()
 
-        val encoderFactory = DefaultEncoderFactory.Builder(context)
-            .setRequestedVideoEncoderSettings(
-                VideoEncoderSettings.Builder()
-                    .setBitrate(targetBitrateBps)
-                    .build()
-            )
-            .build()
+            val encoderFactory = DefaultEncoderFactory.Builder(context)
+                .setRequestedVideoEncoderSettings(
+                    VideoEncoderSettings.Builder()
+                        .setBitrate(targetBitrateBps)
+                        .build()
+                )
+                .build()
 
-        var transformerRef: Transformer? = null
-        try {
             suspendCancellableCoroutine<ExportResult> { cont ->
+                val mainHandler = Handler(Looper.getMainLooper())
+                val holder = ProgressHolder()
+                var pollRunnable: Runnable? = null
+
+                lateinit var transformer: Transformer
                 val listener = object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        pollRunnable?.let { mainHandler.removeCallbacks(it) }
                         onProgress(1f)
                         if (cont.isActive) cont.resume(exportResult)
                     }
@@ -89,24 +96,20 @@ class VideoTrimmerEngine(private val context: Context) {
                         exportResult: ExportResult,
                         exportException: ExportException
                     ) {
+                        pollRunnable?.let { mainHandler.removeCallbacks(it) }
+                        if (outputFile.exists()) runCatching { outputFile.delete() }
                         if (cont.isActive) cont.resumeWithException(exportException)
                     }
                 }
 
-                val transformer = Transformer.Builder(context)
+                transformer = Transformer.Builder(context)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .setEncoderFactory(encoderFactory)
                     .addListener(listener)
                     .build()
 
-                transformerRef = transformer
-                transformer.start(editedMediaItem, outputFile.absolutePath)
-
-                // Poll progress on Main handler loop
-                val handler = android.os.Handler(android.os.Looper.getMainLooper())
-                val holder = ProgressHolder()
-                val pollRunnable = object : Runnable {
+                pollRunnable = object : Runnable {
                     override fun run() {
                         if (!cont.isActive) return
                         val state = transformer.getProgress(holder)
@@ -114,34 +117,43 @@ class VideoTrimmerEngine(private val context: Context) {
                             onProgress((holder.progress / 100f).coerceIn(0f, 0.99f))
                         }
                         if (state != Transformer.PROGRESS_STATE_NOT_STARTED) {
-                            handler.postDelayed(this, 120L)
+                            mainHandler.postDelayed(this, 120L)
                         }
                     }
                 }
-                handler.postDelayed(pollRunnable, 120L)
+
+                transformer.start(editedMediaItem, outputFile.absolutePath)
+                mainHandler.postDelayed(pollRunnable, 120L)
 
                 cont.invokeOnCancellation {
-                    handler.removeCallbacks(pollRunnable)
-                    runCatching { transformer.cancel() }
-                    if (outputFile.exists()) outputFile.delete()
+                    val cancelAction = Runnable {
+                        mainHandler.removeCallbacks(pollRunnable)
+                        runCatching { transformer.cancel() }
+                        if (outputFile.exists()) runCatching { outputFile.delete() }
+                    }
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        cancelAction.run()
+                    } else {
+                        mainHandler.post(cancelAction)
+                    }
                 }
             }
-
-            TrimExportResult(
-                outputFile = outputFile,
-                fileSizeBytes = outputFile.length(),
-                durationMs = durationMs,
-                appliedBitrateBps = targetBitrateBps
-            )
-        } finally {
-            transformerRef = null
         }
+
+        val finalSizeBytes = withContext(Dispatchers.IO) { outputFile.length() }
+        val actualDurationMs = exportResult.durationMs.takeIf { it > 0L } ?: requestedDurationMs
+        return TrimExportResult(
+            outputFile = outputFile,
+            fileSizeBytes = finalSizeBytes,
+            durationMs = actualDurationMs,
+            appliedBitrateBps = targetBitrateBps
+        )
     }
 
     companion object {
         /**
          * Computes a safe H.264 video bitrate (bps) that keeps file size <= targetMaxSizeMb
-         * while prioritizing crisp license plate legibility (3 Mbps .. 14 Mbps).
+         * while prioritizing crisp license plate legibility (2.5 Mbps .. 14 Mbps).
          */
         fun computeTargetVideoBitrateBps(durationMs: Long, targetMaxSizeMb: Int): Int {
             val safeDurationSec = (durationMs / 1000.0).coerceAtLeast(1.0)
@@ -149,7 +161,6 @@ class VideoTrimmerEngine(private val context: Context) {
             val safeMaxMb = targetMaxSizeMb.coerceIn(10, 88)
             val budgetBits = safeMaxMb * 1024.0 * 1024.0 * 8.0 * 0.85
             val computed = (budgetBits / safeDurationSec).toInt()
-            // Cap at 14 Mbps (plenty for crisp 1080p/1440p dashcam) and floor at 2.5 Mbps
             return computed.coerceIn(2_500_000, 14_000_000)
         }
 

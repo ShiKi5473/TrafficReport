@@ -1,6 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="evidence" path="evidence/" />
-    <cache-path name="trimmed_cache" path="trimmed/" />
-    <external-files-path name="external_evidence" path="." />
 </paths>

@@ -88,7 +88,7 @@ fun HomeScreen(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
-            viewModel.createCaseFromVideo(uri, onOpenCase)
+            viewModel.createCaseFromVideo(uri, onCreated = onOpenCase)
         }
     }
 
@@ -409,6 +409,7 @@ private fun CaseSummaryCard(
                 if (remainingDays != null && reportCase.status != CaseStatus.SUBMITTED && reportCase.status != CaseStatus.ARCHIVED) {
                     val (bg, fg, label) = when {
                         remainingDays < 0 -> Triple(Color(0xFFFFEBEE), Color(0xFFC62828), "已逾 7 日期限")
+                        remainingDays == 0L -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "急！今日截止")
                         remainingDays <= 2 -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "急！剩 $remainingDays 天")
                         else -> Triple(Color(0xFFE8F5E9), Color(0xFF1B5E20), "剩餘 $remainingDays 天")
                     }

@@ -4,11 +4,17 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import tw.taichung.trafficreport.data.model.StructuredTaichungAddress
+import tw.taichung.trafficreport.data.model.TaichungDistricts
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -19,41 +25,49 @@ import kotlin.coroutines.resume
  * (行政區 / 路段 / 巷弄號 / 交叉路口).
  *
  * Strategy:
- * 1. Android Geocoder (zh-TW) - fast & accurate Google address DB on Android devices
- * 2. Fallback to OpenStreetMap Nominatim (zh-TW) if Geocoder is unavailable or incomplete
+ * 1. Android Geocoder (zh-TW) with 6s timeout
+ * 2. Fallback to OpenStreetMap Nominatim (zh-TW) serialized via Mutex (<= 1 req/s)
+ * 3. Preserves partial Android Geocoder result if offline / Nominatim fails
  */
 class ReverseGeocoderService(private val context: Context) {
 
-    @Volatile
-    private var lastNominatimCallMs: Long = 0L
+    private val nominatimMutex = Mutex()
+    private var lastNominatimElapsedMs: Long = 0L
 
     suspend fun reverseGeocode(lat: Double, lon: Double): StructuredTaichungAddress =
         withContext(Dispatchers.IO) {
-            // Try Android Geocoder first
-            val androidAddr = queryAndroidGeocoder(lat, lon)
-            if (androidAddr != null) {
-                val rawLine = androidAddr.getAddressLine(0).orEmpty()
-                val fallbackDistrict = androidAddr.subAdminArea ?: androidAddr.locality
-                val parsed = TaichungAddressParser.parse(
+            // 1. Try Android Geocoder first with bounded timeout
+            val androidAddr = withTimeoutOrNull(6_000L) {
+                queryAndroidGeocoder(lat, lon)
+            }
+            val androidParsed = androidAddr?.let { addr ->
+                val rawLine = addr.getAddressLine(0).orEmpty()
+                val fallbackDistrict = addr.subAdminArea ?: addr.locality
+                TaichungAddressParser.parse(
                     rawAddress = rawLine,
                     lat = lat,
                     lon = lon,
                     fallbackDistrict = fallbackDistrict
                 )
-                if (parsed.district.isNotBlank() && parsed.road.isNotBlank()) {
-                    return@withContext parsed
-                }
+            }
+            if (androidParsed != null && androidParsed.district.isNotBlank() && androidParsed.road.isNotBlank()) {
+                return@withContext androidParsed
             }
 
-            // Fallback to OpenStreetMap Nominatim
+            // 2. Fallback to OpenStreetMap Nominatim
             val osm = queryNominatim(lat, lon)
             if (osm != null) return@withContext osm
 
-            // Final fallback: return coordinates in locationNote so user can still proceed
+            // 3. Preserve partial Android result if we got at least a district or road
+            if (androidParsed != null && (androidParsed.district.isNotBlank() || androidParsed.road.isNotBlank())) {
+                return@withContext androidParsed
+            }
+
+            // 4. Final offline fallback
             StructuredTaichungAddress(
                 locationNote = "GPS %.5f, %.5f（離線或查詢失敗，請手動確認路段）".format(lat, lon),
                 rawFormattedAddress = "%.5f, %.5f".format(lat, lon),
-                isInTaichung = tw.taichung.trafficreport.data.model.TaichungDistricts.isRoughlyInTaichung(lat, lon)
+                isInTaichung = TaichungDistricts.isRoughlyInTaichung(lat, lon)
             )
         }
 
@@ -80,14 +94,16 @@ class ReverseGeocoderService(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun queryNominatim(lat: Double, lon: Double): StructuredTaichungAddress? {
-        // Respect Nominatim usage policy (max 1 req/sec)
-        val now = System.currentTimeMillis()
-        val elapsed = now - lastNominatimCallMs
-        if (elapsed in 0..1050L) {
-            Thread.sleep(1050L - elapsed)
+    private suspend fun queryNominatim(lat: Double, lon: Double): StructuredTaichungAddress? {
+        // Strictly enforce Nominatim usage policy (max 1 req/sec) using Mutex + monotonic clock
+        nominatimMutex.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - lastNominatimElapsedMs
+            if (lastNominatimElapsedMs > 0L && elapsed in 0L..1050L) {
+                delay(1050L - elapsed)
+            }
+            lastNominatimElapsedMs = SystemClock.elapsedRealtime()
         }
-        lastNominatimCallMs = System.currentTimeMillis()
 
         return runCatching {
             val url = URL(
@@ -106,7 +122,8 @@ class ReverseGeocoderService(private val context: Context) {
                 val addr = json.optJSONObject("address")
                 val displayName = json.optString("display_name", "")
 
-                val city = addr?.optString("city", "").orEmpty()
+                val cityOrCounty = addr?.optString("city", "").orEmpty()
+                    .ifBlank { addr?.optString("county", "").orEmpty() }
                 val suburb = addr?.optString("suburb", "").orEmpty()
                     .ifBlank { addr?.optString("town", "").orEmpty() }
                     .ifBlank { addr?.optString("city_district", "").orEmpty() }
@@ -114,7 +131,7 @@ class ReverseGeocoderService(private val context: Context) {
                 val houseNumber = addr?.optString("house_number", "").orEmpty()
 
                 val composed = buildString {
-                    if (city.isNotBlank()) append(city)
+                    if (cityOrCounty.isNotBlank()) append(cityOrCounty)
                     if (suburb.isNotBlank()) append(suburb)
                     if (road.isNotBlank()) append(road)
                     if (houseNumber.isNotBlank()) append("${houseNumber}號")

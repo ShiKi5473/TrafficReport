@@ -10,16 +10,27 @@ import tw.taichung.trafficreport.data.model.TaichungDistricts
  */
 object TaichungAddressParser {
 
-    private val POSTAL_PREFIX_REGEX = Regex("""^(?:台灣|臺灣)?\s*(\d{3,6})?\s*""")
+    // Match leading country prefix without stripping "臺灣" from "臺灣大道"
+    private val LEADING_COUNTRY_POSTAL_REGEX = Regex("""^(?:(?:台灣|臺灣)(?!大道)\s*)?(\d{3,6})?\s*""")
     private val KILOMETER_REGEX = Regex("""(\d+(?:\.\d+)?)\s*(?:公里|K|KM)""", RegexOption.IGNORE_CASE)
     private val HIGHWAY_ROAD_REGEX = Regex("""((?:台|臺)\d{1,2}[甲乙丙丁]?線|國道[一二三四五六七八九十\d]+號)""")
+    // Non-greedy road match that never swallows house numbers/lanes/alleys
     private val ROAD_REGEX = Regex(
-        """([\u4e00-\u9fa5A-Za-z0-9]{1,12}(?:大道|路|街|段|線)(?:[一二三四五六七八九十\d]+段)?)"""
+        """([^\s\d號巷弄樓之,，、]{1,10}?(?:大道|路|街|線)(?:[一二三四五六七八九十\d]+段)?)"""
     )
     private val LANE_REGEX = Regex("""(\d+)\s*巷""")
     private val ALLEY_REGEX = Regex("""(\d+)\s*弄""")
-    private val NUMBER_REGEX = Regex("""(\d+)(?:\s*[-之]\s*(\d+))?\s*號""")
-    private val CROSS_ROAD_REGEX = Regex("""(?:與|及|\/|＆|&)\s*([\u4e00-\u9fa5A-Za-z0-9]{2,12}(?:大道|路|街)(?:[一二三四五六七八九十\d]+段)?)\s*(?:路口|交[叉岔]口|口)?""")
+    // Supports both "256之1號" / "256-1號" and "256號之1"
+    private val NUMBER_REGEX = Regex("""(\d+)(?:\s*[-之]\s*(\d+))?\s*號(?:\s*之\s*(\d+))?""")
+    private val CROSS_ROAD_REGEX = Regex(
+        """(?:與|及|\/|＆|&)\s*([^\s\d號巷弄]{2,10}?(?:大道|路|街)(?:[一二三四五六七八九十\d]+段)?)\s*(?:路口|交[叉岔]口|口)?"""
+    )
+    private val OTHER_CITY_REGEX = Regex(
+        """([台臺]北市|新北市|桃園市|[台臺]南市|高雄市|基隆市|新竹市|嘉義市|新竹縣|苗栗縣|彰化縣|南投縣|雲林縣|嘉義縣|屏東縣|宜蘭縣|花蓮縣|[台臺]東縣|澎湖縣|金門縣|連江縣)"""
+    )
+
+    // Sort districts longest-first so "西屯區" matches before "西區" and avoids POI false hits
+    private val DISTRICTS_BY_LENGTH = TaichungDistricts.ALL.sortedByDescending { it.length }
 
     fun parse(
         rawAddress: String,
@@ -30,14 +41,11 @@ object TaichungAddressParser {
     ): StructuredTaichungAddress {
         val normalized = rawAddress
             .trim()
-            .replace("台灣", "臺灣")
+            .replace("台灣大道", "臺灣大道")
             .replace("台中市", "臺中市")
             .replace("台中縣", "臺中市")
-            .replace("台灣大道", "臺灣大道")
 
-        // Check whether explicitly another city/county
-        val otherCityMatch = Regex("""(臺北市|新北市|桃園市|臺南市|高雄市|基隆市|新竹市|嘉義市|新竹縣|苗栗縣|彰化縣|南投縣|雲林縣|嘉義縣|屏東縣|宜蘭縣|花蓮縣|臺東縣|澎湖縣|金門縣|連江縣)""")
-            .find(normalized)
+        val otherCityMatch = OTHER_CITY_REGEX.find(normalized)
         val inTaichungByText = normalized.contains("臺中市") || otherCityMatch == null
         val inTaichungByCoord = if (lat != null && lon != null) {
             TaichungDistricts.isRoughlyInTaichung(lat, lon)
@@ -45,27 +53,33 @@ object TaichungAddressParser {
             true
         }
 
-        // Extract postal code if present
-        val postalMatch = Regex("""(?<!\d)(4\d{2})\d{0,3}(?!\d)""").find(normalized)
-        val districtFromPostal = postalMatch?.groupValues?.getOrNull(1)?.let {
-            TaichungDistricts.POSTAL_TO_DISTRICT[it]
-        }
+        // Only match postal code at the very start of the address (never inside "401號")
+        val leadingMatch = LEADING_COUNTRY_POSTAL_REGEX.find(normalized)
+        val leadingPostal = leadingMatch?.groupValues?.getOrNull(1)?.take(3).orEmpty()
+        val districtFromPostal = TaichungDistricts.POSTAL_TO_DISTRICT[leadingPostal]
 
-        // Extract Taichung district
-        var district = TaichungDistricts.ALL.firstOrNull { normalized.contains(it) }
+        // Prefer matching district after "臺中市" if present so POIs like "臺中區監理所" don't collide
+        val searchAreaForDistrict = if (normalized.contains("臺中市")) {
+            normalized.substringAfter("臺中市")
+        } else {
+            normalized
+        }
+        val district = DISTRICTS_BY_LENGTH.firstOrNull { searchAreaForDistrict.startsWith(it) }
+            ?: DISTRICTS_BY_LENGTH.firstOrNull { searchAreaForDistrict.contains(it) && !searchAreaForDistrict.contains("臺中區監理") }
             ?: TaichungDistricts.normalizeDistrict(fallbackDistrict)
             ?: districtFromPostal
             ?: ""
 
-        // Strip leading country/postal/city prefix ONLY (never strip "臺灣" inside "臺灣大道"!)
         var remainder = normalized
-            .replace(POSTAL_PREFIX_REGEX, "")
+            .replace(LEADING_COUNTRY_POSTAL_REGEX, "")
             .replace(Regex("""^\d{3,6}\s*"""), "")
-            .replace(Regex("""^臺灣\s*(?!大道)"""), "")
+            .replace(Regex("""^(?:台灣|臺灣)(?!大道)\s*"""), "")
             .replace(Regex("""^臺中市\s*"""), "")
             .trim()
 
-        if (district.isNotBlank() && remainder.contains(district)) {
+        if (district.isNotBlank() && remainder.startsWith(district)) {
+            remainder = remainder.removePrefix(district).trim()
+        } else if (district.isNotBlank() && remainder.contains(district)) {
             remainder = remainder.substringAfter(district).trim()
         }
         // Strip neighborhood / village (e.g., 惠來里, 逢甲里)
@@ -78,10 +92,8 @@ object TaichungAddressParser {
             remainder = remainder.removeRange(m.range).trim()
         }
 
-        // Extract kilometer marker (e.g., 台74線 14.5K)
         val kilometer = KILOMETER_REGEX.find(remainder)?.groupValues?.getOrNull(1).orEmpty()
 
-        // Extract road name
         val road = HIGHWAY_ROAD_REGEX.find(remainder)?.groupValues?.getOrNull(1)
             ?: ROAD_REGEX.find(remainder)?.groupValues?.getOrNull(1)
             ?: ""
@@ -97,8 +109,8 @@ object TaichungAddressParser {
         val numMatch = NUMBER_REGEX.find(afterRoad)
         val number = numMatch?.groupValues?.getOrNull(1).orEmpty()
         val subNumber = numMatch?.groupValues?.getOrNull(2).orEmpty()
+            .ifBlank { numMatch?.groupValues?.getOrNull(3).orEmpty() }
 
-        // If no house number / lane / km / crossroad was extracted, put a helpful note for Taichung validation
         val hasSpecificDetail = lane.isNotBlank() || alley.isNotBlank() ||
             number.isNotBlank() || kilometer.isNotBlank() || crossRoad.isNotBlank()
 

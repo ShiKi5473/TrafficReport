@@ -135,9 +135,14 @@ data class ReportCase(
     }
 
     /**
-     * Validates all mandatory Taichung Police tvrweb portal constraints.
+     * Validates all mandatory Taichung Police tvrweb portal constraints,
+     * including combined video + snapshot total package bytes (<= 100 MB).
      */
-    fun validateForTaichungPortal(today: LocalDate = LocalDate.now(TAIPEI_ZONE)): List<ValidationIssue> {
+    fun validateForTaichungPortal(
+        today: LocalDate = LocalDate.now(TAIPEI_ZONE),
+        nowTime: java.time.LocalTime? = null,
+        totalPackageBytesOverride: Long? = null
+    ): List<ValidationIssue> {
         val issues = mutableListOf<ValidationIssue>()
 
         if (platePart1.length < 2 || platePart2.length < 2) {
@@ -162,6 +167,11 @@ data class ReportCase(
         val mm = timeDigits.drop(2).take(2).toIntOrNull()
         if (timeDigits.length != 4 || hh == null || mm == null || hh !in 0..23 || mm !in 0..59) {
             issues += ValidationIssue("違規時間", "請填寫 4 碼 24 小時制時間（例如 0830、2145）")
+        } else if (parsedDate != null && parsedDate == today && nowTime != null) {
+            val entered = java.time.LocalTime.of(hh, mm)
+            if (entered.isAfter(nowTime.plusMinutes(5))) {
+                issues += ValidationIssue("違規時間", "違規時間不可晚於目前時間")
+            }
         }
 
         if (district.isBlank() || TaichungDistricts.normalizeDistrict(district) == null) {
@@ -203,8 +213,10 @@ data class ReportCase(
             issues += ValidationIssue("佐證檔案", "臺中檢舉系統最多僅能上傳 $MAX_PORTAL_FILES 個檔案（目前 $count 個）")
         }
 
-        if (exportedVideoSizeBytes > MAX_PORTAL_TOTAL_BYTES) {
-            issues += ValidationIssue("檔案容量", "影片大小超過臺中檢舉系統 100MB 總容量上限，請重新壓縮剪輯")
+        val effectiveBytes = totalPackageBytesOverride ?: exportedVideoSizeBytes
+        if (effectiveBytes > MAX_PORTAL_TOTAL_BYTES) {
+            val mb = effectiveBytes / (1024.0 * 1024.0)
+            issues += ValidationIssue("檔案容量", "全部佐證檔案合計 ${"%.1f".format(mb)} MB，超過臺中檢舉系統 100MB 總容量上限，請重新壓縮剪輯或刪減截圖")
         }
 
         return issues

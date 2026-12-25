@@ -27,10 +27,10 @@ fun AppNavHost(
     val navController = rememberNavController()
     val listViewModel: CaseListViewModel = viewModel(factory = CaseListViewModel.Factory(app))
 
-    // If user shared a dashcam video directly from Gallery/Files, auto-create case & jump right into editor!
+    // Copy temporary ACTION_SEND video into app-private storage and jump straight into editor
     LaunchedEffect(sharedVideoUri) {
         if (sharedVideoUri != null) {
-            listViewModel.createCaseFromVideo(sharedVideoUri) { newId ->
+            listViewModel.createCaseFromVideo(sharedVideoUri, isTemporaryShare = true) { newId ->
                 onSharedVideoHandled()
                 navController.navigate("editor/$newId")
             }

@@ -20,11 +20,8 @@ object Mp4GpsExtractor {
     private val ISO6709_REGEX = Regex("""([+-]\d{1,2}\.\d+)([+-]\d{1,3}\.\d+)""")
     private const val CHUNK_SIZE = 256 * 1024 // 256 KB streaming chunks
     private const val OVERLAP_SIZE = 512
-    private const val MAX_SCAN_BYTES = 180L * 1024L * 1024L // cap raw scan safely for huge files
+    private const val MAX_SCAN_BYTES = 320L * 1024L * 1024L
 
-    /**
-     * Parses Android MediaMetadataRetriever.METADATA_KEY_LOCATION string (ISO 6709).
-     */
     fun parseIso6709Location(locationMeta: String?): GpsTrackPoint? {
         if (locationMeta.isNullOrBlank()) return null
         val match = ISO6709_REGEX.find(locationMeta.trim()) ?: return null
@@ -41,7 +38,7 @@ object Mp4GpsExtractor {
 
     /**
      * Streams through an MP4 InputStream in bounded 256KB chunks (zero OOM risk on 4K dashcam files)
-     * and extracts embedded NMEA sentences and Novatek `freeGPS ` records.
+     * and extracts embedded NMEA sentences and Novatek `freeGPS ` records without overlap duplicates.
      */
     fun extractFromStream(
         inputStream: InputStream,
@@ -58,17 +55,17 @@ object Mp4GpsExtractor {
             if (read <= 0) break
             totalScanned += read
 
-            val combined = ByteArray(tail.size + read)
-            if (tail.isNotEmpty()) {
-                System.arraycopy(tail, 0, combined, 0, tail.size)
+            val prevTailLen = tail.size
+            val combined = ByteArray(prevTailLen + read)
+            if (prevTailLen > 0) {
+                System.arraycopy(tail, 0, combined, 0, prevTailLen)
             }
-            System.arraycopy(readBuf, 0, combined, tail.size, read)
+            System.arraycopy(readBuf, 0, combined, prevTailLen, read)
 
-            // 1. Scan for Novatek "freeGPS " binary records
-            points += scanNovatekBinaryChunks(combined, points.size)
+            // Only emit records that end in the newly read region (>= prevTailLen) to avoid overlap duplicates
+            points += scanNovatekBinaryChunks(combined, points.size, minEndExclusive = prevTailLen)
 
-            // 2. Scan for ASCII NMEA sentences ($GPRMC / $GNRMC / $GPGGA / $GNGGA)
-            val ascii = extractPrintableNmeaSlices(combined)
+            val ascii = extractPrintableNmeaSlices(combined, minEndExclusive = prevTailLen)
             if (ascii.isNotEmpty()) {
                 for (line in ascii) {
                     val pt = NmeaParser.parseNmeaSentence(
@@ -83,26 +80,19 @@ object Mp4GpsExtractor {
                 }
             }
 
-            // Keep overlap tail so boundary-spanning records are never split and missed
             val nextTailSize = minOf(OVERLAP_SIZE, combined.size)
             tail = combined.copyOfRange(combined.size - nextTailSize, combined.size)
         }
 
-        val deduplicated = deduplicateConsecutive(points)
+        val deduplicated = deduplicateRecentWindow(points)
         return distributeTimestamps(deduplicated, videoDurationMs)
     }
 
-    /**
-     * Scans a byte slice for Novatek `freeGPS ` binary telemetry blocks.
-     * Standard Novatek NT96660/NT96670/NT98529 GPS struct layout after "freeGPS ":
-     * Offset +0..3:  "free" (or box header)
-     * Offset +4..7:  "GPS "
-     * Depending on firmware revision, the payload either starts with 40-byte header + RMC binary struct:
-     *   int32 hour, minute, second, year, month, day (little endian)
-     *   byte active ('A'), byte ns ('N'/'S'), byte ew ('E'/'W'), byte reserved
-     *   float32 lat (DDMM.MMMM), float32 lon (DDDMM.MMMM), float32 speed (knots)
-     */
-    internal fun scanNovatekBinaryChunks(data: ByteArray, startIndex: Int): List<GpsTrackPoint> {
+    internal fun scanNovatekBinaryChunks(
+        data: ByteArray,
+        startIndex: Int,
+        minEndExclusive: Int = 0
+    ): List<GpsTrackPoint> {
         val found = mutableListOf<GpsTrackPoint>()
         val marker = byteArrayOf(
             'f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte(),
@@ -112,13 +102,15 @@ object Mp4GpsExtractor {
         var idx = startIndex
         while (i <= data.size - 80) {
             if (matchesAt(data, i, marker)) {
-                // Try known Novatek payload offsets (some firmwares use +48, some +16, some +8)
-                val parsed = parseNovatekAtOffset(data, i + 48, idx)
-                    ?: parseNovatekAtOffset(data, i + 16, idx)
-                    ?: parseNovatekAtOffset(data, i + 8, idx)
-                if (parsed != null) {
-                    found += parsed
-                    idx++
+                val parsedWithEnd = parseNovatekAtOffset(data, i + 48, idx)?.let { it to (i + 88) }
+                    ?: parseNovatekAtOffset(data, i + 16, idx)?.let { it to (i + 56) }
+                    ?: parseNovatekAtOffset(data, i + 8, idx)?.let { it to (i + 48) }
+                if (parsedWithEnd != null) {
+                    val (pt, endPos) = parsedWithEnd
+                    if (endPos > minEndExclusive) {
+                        found += pt
+                        idx++
+                    }
                     i += 64
                     continue
                 }
@@ -141,7 +133,7 @@ object Mp4GpsExtractor {
         val active = buf.get().toInt().toChar()
         val ns = buf.get().toInt().toChar()
         val ew = buf.get().toInt().toChar()
-        buf.get() // reserved
+        buf.get()
 
         val latRaw = buf.float.toDouble()
         val lonRaw = buf.float.toDouble()
@@ -179,7 +171,6 @@ object Mp4GpsExtractor {
 
     private fun convertDdmmFloatToDecimal(ddmm: Double, hemisphere: Char): Double? {
         if (!ddmm.isFinite() || ddmm <= 0.0) return null
-        // Some Novatek firmwares already store decimal degrees (< 180), most store DDMM.MMMM (>= 100)
         val decimal = if (ddmm > 180.0) {
             val degrees = (ddmm / 100.0).toInt()
             val minutes = ddmm - (degrees * 100.0)
@@ -199,9 +190,10 @@ object Mp4GpsExtractor {
     }
 
     /**
-     * Fast byte-level scan for `$GP` or `$GN` sentences without decoding the whole binary chunk as UTF-8.
+     * Byte-level scanner for `$GP`/`$GN` NMEA sentences.
+     * Stops cleanly at any subsequent `$` byte so packed sentences (`$GPGGA...$GPRMC...`) never merge.
      */
-    private fun extractPrintableNmeaSlices(data: ByteArray): List<String> {
+    private fun extractPrintableNmeaSlices(data: ByteArray, minEndExclusive: Int = 0): List<String> {
         val result = mutableListOf<String>()
         var i = 0
         val dollar = '$'.code.toByte()
@@ -212,6 +204,7 @@ object Mp4GpsExtractor {
                 var j = i
                 while (j < data.size && sb.length < 120) {
                     val b = data[j].toInt() and 0xFF
+                    if (j > i && b == dollar.toInt()) break
                     if (b == '\r'.code || b == '\n'.code || b == 0) break
                     if (b < 0x20 || b > 0x7E) break
                     sb.append(b.toChar())
@@ -219,7 +212,9 @@ object Mp4GpsExtractor {
                 }
                 val candidate = sb.toString()
                 if (candidate.length >= 25 && (candidate.contains("RMC,") || candidate.contains("GGA,"))) {
-                    result += candidate
+                    if (j > minEndExclusive) {
+                        result += candidate
+                    }
                     i = j
                     continue
                 }
@@ -229,16 +224,23 @@ object Mp4GpsExtractor {
         return result
     }
 
-    private fun deduplicateConsecutive(points: List<GpsTrackPoint>): List<GpsTrackPoint> {
+    private fun deduplicateRecentWindow(points: List<GpsTrackPoint>): List<GpsTrackPoint> {
         if (points.size <= 1) return points
         val out = ArrayList<GpsTrackPoint>(points.size)
         for (pt in points) {
-            val prev = out.lastOrNull()
-            val sameCoordAndTime = prev != null &&
-                kotlin.math.abs(prev.latitude - pt.latitude) < 1e-7 &&
-                kotlin.math.abs(prev.longitude - pt.longitude) < 1e-7 &&
-                prev.utcTime == pt.utcTime
-            if (!sameCoordAndTime) out += pt
+            val recentStart = (out.size - 4).coerceAtLeast(0)
+            var isDup = false
+            for (k in recentStart until out.size) {
+                val prev = out[k]
+                if (kotlin.math.abs(prev.latitude - pt.latitude) < 1e-7 &&
+                    kotlin.math.abs(prev.longitude - pt.longitude) < 1e-7 &&
+                    prev.utcTime == pt.utcTime
+                ) {
+                    isDup = true
+                    break
+                }
+            }
+            if (!isDup) out += pt
         }
         return out
     }
@@ -248,17 +250,9 @@ object Mp4GpsExtractor {
         videoDurationMs: Long
     ): List<GpsTrackPoint> {
         if (points.isEmpty()) return emptyList()
-        val firstTime = points.firstOrNull { it.utcTime != null }?.utcTime
-        if (firstTime != null) {
-            val timed = points.mapIndexed { idx, pt ->
-                val offset = if (pt.utcTime != null) {
-                    java.time.Duration.between(firstTime, pt.utcTime).toMillis().coerceAtLeast(0L)
-                } else {
-                    idx * 1000L
-                }
-                pt.copy(timestampOffsetMs = offset)
-            }
-            if (timed.last().timestampOffsetMs > 0L) return timed
+        val timedNormalized = NmeaParser.normalizeTrackTimestamps(points)
+        if (timedNormalized.any { it.utcTime != null } && timedNormalized.last().timestampOffsetMs > 0L) {
+            return timedNormalized
         }
         if (videoDurationMs > 0L && points.size > 1) {
             val step = videoDurationMs.toDouble() / (points.size - 1)
@@ -266,12 +260,9 @@ object Mp4GpsExtractor {
                 pt.copy(timestampOffsetMs = (idx * step).toLong())
             }
         }
-        return points
+        return timedNormalized
     }
 
-    /**
-     * Picks the GPS point closest to the user's selected video timestamp.
-     */
     fun findClosestPoint(track: List<GpsTrackPoint>, targetMs: Long): GpsTrackPoint? {
         if (track.isEmpty()) return null
         return track.minByOrNull { kotlin.math.abs(it.timestampOffsetMs - targetMs) }

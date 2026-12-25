@@ -9,39 +9,40 @@ import java.time.LocalDateTime
  */
 object TimestampOcrParser {
 
-    // Matches 2026/12/25 14:32:18, 2026-12-25 14:32:18, 2026.12.25 14:32:18, or compact 2026/12/25 14:32
     private val YMD_TIME_REGEX = Regex(
-        """(20[1-3]\d)\s*[/.\-]\s*([01]?\d)\s*[/.\-]\s*([0-3]?\d)\s+([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?:\s*[:.;]\s*([0-5]\d))?"""
+        """(?<!\d)(20[1-3]\d)\s*[/.\-]\s*([01]?\d)\s*[/.\-]\s*([0-3]?\d)\s+([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?:\s*[:.;]\s*([0-5]\d))?"""
     )
 
-    // Matches DD/MM/YYYY HH:MM:SS (some European/Garmin firmwares)
-    private val DMY_TIME_REGEX = Regex(
-        """([0-3]?\d)\s*[/.\-]\s*([01]?\d)\s*[/.\-]\s*(20[1-3]\d)\s+([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?:\s*[:.;]\s*([0-5]\d))?"""
+    // Matches both DD/MM/YYYY and MM/DD/YYYY HH:MM:SS
+    private val DMY_OR_MDY_TIME_REGEX = Regex(
+        """(?<!\d)([0-3]?\d)\s*[/.\-]\s*([0-3]?\d)\s*[/.\-]\s*(20[1-3]\d)\s+([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?:\s*[:.;]\s*([0-5]\d))?"""
     )
 
-    // Matches ROC year 113/12/25 14:32:18 -> 2024/12/25
     private val ROC_TIME_REGEX = Regex(
         """(?<!\d)(1[012]\d)\s*[/.\-]\s*([01]?\d)\s*[/.\-]\s*([0-3]?\d)\s+([0-2]?\d)\s*[:.;]\s*([0-5]\d)(?:\s*[:.;]\s*([0-5]\d))?"""
     )
 
-    // GPS decimal degree overlays: "N24.16234 E120.64012", "24.16234N 120.64012E", "E120.6401 N24.1623"
+    // Word-bounded GPS regexes so "ON 24.1623 NEW 120.6401" never steals N/W from English words
     private val GPS_PREFIX_NE_REGEX = Regex(
-        """([NS])\s*(\d{1,2}\.\d{3,7})[\s,;/]+([EW])\s*(\d{2,3}\.\d{3,7})""",
+        """(?<![A-Za-z])([NS])\s*(\d{1,2}\.\d{3,7})[\s,;/]+(?<![A-Za-z])([EW])\s*(\d{2,3}\.\d{3,7})""",
         RegexOption.IGNORE_CASE
     )
     private val GPS_PREFIX_EN_REGEX = Regex(
-        """([EW])\s*(\d{2,3}\.\d{3,7})[\s,;/]+([NS])\s*(\d{1,2}\.\d{3,7})""",
+        """(?<![A-Za-z])([EW])\s*(\d{2,3}\.\d{3,7})[\s,;/]+(?<![A-Za-z])([NS])\s*(\d{1,2}\.\d{3,7})""",
         RegexOption.IGNORE_CASE
     )
     private val GPS_SUFFIX_NE_REGEX = Regex(
-        """(\d{1,2}\.\d{3,7})\s*°?\s*([NS])[\s,;/]+(\d{2,3}\.\d{3,7})\s*°?\s*([EW])""",
+        """(\d{1,2}\.\d{3,7})\s*°?\s*([NS])(?![A-Za-z])[\s,;/]+(\d{2,3}\.\d{3,7})\s*°?\s*([EW])(?![A-Za-z])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GPS_SUFFIX_EN_REGEX = Regex(
+        """(\d{2,3}\.\d{3,7})\s*°?\s*([EW])(?![A-Za-z])[\s,;/]+(\d{1,2}\.\d{3,7})\s*°?\s*([NS])(?![A-Za-z])""",
         RegexOption.IGNORE_CASE
     )
     private val GPS_DMS_REGEX = Regex(
-        """(\d{1,2})°\s*(\d{1,2})['′]\s*(\d{1,2}(?:\.\d+)?)["″]?\s*([NS])[\s,;/]+(\d{2,3})°\s*(\d{1,2})['′]\s*(\d{1,2}(?:\.\d+)?)["″]?\s*([EW])""",
+        """(\d{1,2})°\s*(\d{1,2})['′]\s*(\d{1,2}(?:\.\d+)?)["″]?\s*([NS])(?![A-Za-z])[\s,;/]+(\d{2,3})°\s*(\d{1,2})['′]\s*(\d{1,2}(?:\.\d+)?)["″]?\s*([EW])(?![A-Za-z])""",
         RegexOption.IGNORE_CASE
     )
-    // Plain decimal pair in Taiwan bounding box: "24.16234, 120.64012" or "lat: 24.1623 lon: 120.6401"
     private val GPS_TAIWAN_PAIR_REGEX = Regex(
         """(?<!\d)(2[1-6]\.\d{4,7})\D{1,15}(1(?:1[89]|2[0-2])\.\d{4,7})(?!\d)"""
     )
@@ -64,11 +65,14 @@ object TimestampOcrParser {
             }
         }
 
-        DMY_TIME_REGEX.find(cleaned)?.let { m ->
+        DMY_OR_MDY_TIME_REGEX.find(cleaned)?.let { m ->
             val d1 = m.groupValues[1].toInt()
             val d2 = m.groupValues[2].toInt()
-            // Disambiguate DD/MM vs MM/DD: if d1 > 12 it is definitely DD/MM
-            val (month, day) = if (d1 > 12) d2 to d1 else d2 to d1
+            val (month, day) = when {
+                d1 > 12 -> d2 to d1 // definitely DD/MM/YYYY
+                d2 > 12 -> d1 to d2 // definitely MM/DD/YYYY
+                else -> d2 to d1    // default DD/MM/YYYY
+            }
             val dt = buildDateTime(
                 m.groupValues[3].toInt(),
                 month,
@@ -78,7 +82,7 @@ object TimestampOcrParser {
                 m.groupValues[6].toIntOrNull() ?: 0
             )
             if (dt != null) {
-                return ExtractedTimestamp(dt, "影片時間浮水印 OCR (DMY)", 0.90f)
+                return ExtractedTimestamp(dt, "影片時間浮水印 OCR (DMY/MDY)", 0.90f)
             }
         }
 
@@ -100,12 +104,11 @@ object TimestampOcrParser {
         return null
     }
 
-    /**
-     * Extracts (latitude, longitude) from OCR watermark text or SRT text.
-     */
     fun parseCoordinateFromText(rawText: String): Pair<Double, Double>? {
         if (rawText.isBlank()) return null
-        val text = rawText.replace('，', ',').replace('：', ':')
+        val text = normalizeNumericOcrNoise(rawText)
+            .replace('，', ',')
+            .replace('：', ':')
 
         GPS_DMS_REGEX.find(text)?.let { m ->
             val lat = dmsToDecimal(
@@ -113,52 +116,57 @@ object TimestampOcrParser {
                 m.groupValues[2].toDouble(),
                 m.groupValues[3].toDouble(),
                 m.groupValues[4].uppercase()
-            )
+            ) ?: return@let
             val lon = dmsToDecimal(
                 m.groupValues[5].toDouble(),
                 m.groupValues[6].toDouble(),
                 m.groupValues[7].toDouble(),
                 m.groupValues[8].uppercase()
-            )
-            if (isPlausibleTaiwanOrGlobalCoord(lat, lon)) return lat to lon
+            ) ?: return@let
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
         }
 
         GPS_PREFIX_NE_REGEX.find(text)?.let { m ->
             val lat = applySign(m.groupValues[2].toDoubleOrNull() ?: return@let, m.groupValues[1])
             val lon = applySign(m.groupValues[4].toDoubleOrNull() ?: return@let, m.groupValues[3])
-            if (isPlausibleTaiwanOrGlobalCoord(lat, lon)) return lat to lon
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
         }
 
         GPS_PREFIX_EN_REGEX.find(text)?.let { m ->
             val lon = applySign(m.groupValues[2].toDoubleOrNull() ?: return@let, m.groupValues[1])
             val lat = applySign(m.groupValues[4].toDoubleOrNull() ?: return@let, m.groupValues[3])
-            if (isPlausibleTaiwanOrGlobalCoord(lat, lon)) return lat to lon
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
         }
 
         GPS_SUFFIX_NE_REGEX.find(text)?.let { m ->
             val lat = applySign(m.groupValues[1].toDoubleOrNull() ?: return@let, m.groupValues[2])
             val lon = applySign(m.groupValues[3].toDoubleOrNull() ?: return@let, m.groupValues[4])
-            if (isPlausibleTaiwanOrGlobalCoord(lat, lon)) return lat to lon
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
+        }
+
+        GPS_SUFFIX_EN_REGEX.find(text)?.let { m ->
+            val lon = applySign(m.groupValues[1].toDoubleOrNull() ?: return@let, m.groupValues[2])
+            val lat = applySign(m.groupValues[3].toDoubleOrNull() ?: return@let, m.groupValues[4])
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
         }
 
         GPS_TAIWAN_PAIR_REGEX.find(text)?.let { m ->
             val lat = m.groupValues[1].toDoubleOrNull() ?: return@let
             val lon = m.groupValues[2].toDoubleOrNull() ?: return@let
-            if (isPlausibleTaiwanOrGlobalCoord(lat, lon)) return lat to lon
+            if (NmeaParser.isValidCoordinate(lat, lon)) return lat to lon
         }
 
         return null
     }
 
     private fun normalizeNumericOcrNoise(raw: String): String {
-        // Fix common OCR confusions inside date/time patterns without wrecking letters like N/E
         return raw
             .replace('：', ':')
             .replace('／', '/')
             .replace('—', '-')
             .replace('–', '-')
-            .replace(Regex("""(?<=\d)[Oo](?=\d|[:/\-])|(?<=[:/\-])[Oo](?=\d)"""), "0")
-            .replace(Regex("""(?<=\d)[Il|](?=\d|[:/\-])|(?<=[:/\-])[Il|](?=\d)"""), "1")
+            .replace(Regex("""(?<=\d)[Oo](?=\d|[:/.\-])|(?<=[:/.\-])[Oo](?=\d)"""), "0")
+            .replace(Regex("""(?<=\d)[Il|](?=\d|[:/.\-])|(?<=[:/.\-])[Il|](?=\d)"""), "1")
     }
 
     private fun buildDateTime(
@@ -175,16 +183,13 @@ object TimestampOcrParser {
         return runCatching { LocalDateTime.of(year, month, day, hour, minute, second) }.getOrNull()
     }
 
-    private fun dmsToDecimal(d: Double, m: Double, s: Double, hemi: String): Double {
+    private fun dmsToDecimal(d: Double, m: Double, s: Double, hemi: String): Double? {
+        if (m < 0.0 || m >= 60.0 || s < 0.0 || s >= 60.0) return null
         val v = d + (m / 60.0) + (s / 3600.0)
         return applySign(v, hemi)
     }
 
     private fun applySign(v: Double, hemi: String): Double {
         return if (hemi.equals("S", true) || hemi.equals("W", true)) -v else v
-    }
-
-    private fun isPlausibleTaiwanOrGlobalCoord(lat: Double, lon: Double): Boolean {
-        return NmeaParser.isValidCoordinate(lat, lon)
     }
 }

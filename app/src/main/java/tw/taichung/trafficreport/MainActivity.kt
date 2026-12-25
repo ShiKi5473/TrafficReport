@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -47,6 +48,8 @@ class MainActivity : ComponentActivity() {
             }
             if (uri != null) {
                 pendingSharedVideo.value = uri
+                // Clear consumed ACTION_SEND so config changes or restarts never recreate duplicate cases
+                setIntent(Intent(Intent.ACTION_MAIN))
             }
         }
     }
