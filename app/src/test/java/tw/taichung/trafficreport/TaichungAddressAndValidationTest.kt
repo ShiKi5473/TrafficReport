@@ -1,0 +1,94 @@
+package tw.taichung.trafficreport
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tw.taichung.trafficreport.data.model.ReportCase
+import tw.taichung.trafficreport.data.model.ReporterProfile
+import tw.taichung.trafficreport.engine.geo.TaichungAddressParser
+import tw.taichung.trafficreport.engine.media.VideoTrimmerEngine
+import java.time.LocalDate
+
+class TaichungAddressAndValidationTest {
+
+    @Test
+    fun parsesComplexTaichungAddressIntoPortalFields() {
+        val addr = TaichungAddressParser.parse("407臺中市西屯區臺灣大道三段99號")
+        assertTrue(addr.isInTaichung)
+        assertEquals("西屯區", addr.district)
+        assertEquals("臺灣大道三段", addr.road)
+        assertEquals("99", addr.number)
+
+        val alleyAddr = TaichungAddressParser.parse("台中市南屯區文心路一段123巷4弄5之1號")
+        assertTrue(alleyAddr.isInTaichung)
+        assertEquals("南屯區", alleyAddr.district)
+        assertEquals("文心路一段", alleyAddr.road)
+        assertEquals("123", alleyAddr.lane)
+        assertEquals("4", alleyAddr.alley)
+        assertEquals("5", alleyAddr.number)
+        assertEquals("1", alleyAddr.subNumber)
+
+        val crossAddr = TaichungAddressParser.parse("臺中市西屯區臺灣大道三段與朝富路口")
+        assertEquals("西屯區", crossAddr.district)
+        assertEquals("臺灣大道三段", crossAddr.road)
+        assertEquals("朝富路", crossAddr.crossRoad)
+
+        val highwayAddr = TaichungAddressParser.parse("臺中市北屯區台74線 18.5K")
+        assertEquals("北屯區", highwayAddr.district)
+        assertEquals("台74線", highwayAddr.road)
+        assertEquals("18.5", highwayAddr.kilometer)
+    }
+
+    @Test
+    fun flagsNonTaichungAddress() {
+        val outside = TaichungAddressParser.parse("500彰化縣彰化市中正路二段100號", lat = 24.076, lon = 120.541)
+        assertFalse(outside.isInTaichung)
+    }
+
+    @Test
+    fun validatesTaiwanNationalIdChecksum() {
+        assertTrue(ReporterProfile.isValidTaiwanIdOrArc("A123456789"))
+        assertFalse(ReporterProfile.isValidTaiwanIdOrArc("A123456780"))
+        assertFalse(ReporterProfile.isValidTaiwanIdOrArc("1234567890"))
+        assertFalse(ReporterProfile.isValidTaiwanIdOrArc("A12345"))
+    }
+
+    @Test
+    fun validatesTaichungPortalRulesAnd7DayDeadline() {
+        val today = LocalDate.of(2026, 12, 26)
+        val validCase = ReportCase(
+            platePart1 = "BQA",
+            platePart2 = "8899",
+            violationDate = "2026-12-23",
+            violationTimeHHmm = "1432",
+            district = "西屯區",
+            road = "臺灣大道三段",
+            crossRoad = "朝富路",
+            violationItemId = "art42_turn_signal_lane_change",
+            violationDescription = "變換車道未打方向燈。",
+            exportedVideoPath = "/tmp/clip.mp4",
+            exportedVideoSizeBytes = 15L * 1024L * 1024L
+        )
+        assertEquals(4L, validCase.remainingReportDays(today))
+        assertTrue(validCase.validateForTaichungPortal(today).isEmpty())
+
+        val expiredCase = validCase.copy(violationDate = "2026-12-10")
+        assertTrue(expiredCase.isExpired(today))
+        assertTrue(expiredCase.validateForTaichungPortal(today).any { it.field == "檢舉期限" && it.isBlocking })
+
+        val missingDetailLoc = validCase.copy(crossRoad = "", number = "", lane = "", kilometer = "", locationNote = "")
+        assertTrue(missingDetailLoc.validateForTaichungPortal(today).any { it.field == "詳細地點" && it.isBlocking })
+    }
+
+    @Test
+    fun computesSafeBitrateUnderTaichungSizeLimit() {
+        val bitrate20s = VideoTrimmerEngine.computeTargetVideoBitrateBps(20_000L, targetMaxSizeMb = 45)
+        assertTrue(bitrate20s in 2_500_000..14_000_000)
+
+        val bitrate120s = VideoTrimmerEngine.computeTargetVideoBitrateBps(120_000L, targetMaxSizeMb = 45)
+        val estBytes120s = VideoTrimmerEngine.estimateFileSizeBytes(120_000L, targetMaxSizeMb = 45)
+        assertTrue("Expected estimated size <= 50MB, got $estBytes120s", estBytes120s <= 50L * 1024L * 1024L)
+        assertTrue(bitrate120s < bitrate20s)
+    }
+}
