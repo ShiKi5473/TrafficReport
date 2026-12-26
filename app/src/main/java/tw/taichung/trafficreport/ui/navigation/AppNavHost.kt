@@ -41,7 +41,12 @@ fun AppNavHost(
     // Copy temporary ACTION_SEND video into app-private storage and jump straight into editor
     LaunchedEffect(sharedVideo) {
         if (sharedVideo != null) {
-            listViewModel.createCaseFromVideo(sharedVideo.uri, isTemporaryShare = true, moment = sharedVideo.moment) { newId ->
+            listViewModel.createCaseFromVideo(
+                videoUri = sharedVideo.uri,
+                extraVideoUris = sharedVideo.extraUris,
+                isTemporaryShare = true,
+                moment = sharedVideo.moment
+            ) { newId ->
                 onSharedVideoHandled()
                 navController.navigate("editor/$newId")
             }

@@ -4,8 +4,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Outline
 import android.graphics.RectF
 import android.net.Uri
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,7 +17,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -85,6 +95,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -98,7 +109,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -117,6 +130,7 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.time.LocalTime
+import tw.taichung.trafficreport.R
 import tw.taichung.trafficreport.data.model.PlateCandidate
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.TaichungDistricts
@@ -282,6 +296,35 @@ private fun VideoAndTrimTab(
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
     var previewSize by remember { mutableStateOf(IntSize.Zero) }
+    var zoomScale by remember(reportCase.sourceVideoUri) { mutableFloatStateOf(1f) }
+    var zoomOffset by remember(reportCase.sourceVideoUri) { mutableStateOf(Offset.Zero) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    fun clampZoomOffset(raw: Offset, scale: Float): Offset {
+        val surface = playerViewRef?.videoSurfaceView
+        val w = surface?.width?.takeIf { it > 0 } ?: previewSize.width
+        val h = surface?.height?.takeIf { it > 0 } ?: previewSize.height
+        val maxX = ((scale - 1f) * w / 2f).coerceAtLeast(0f)
+        val maxY = ((scale - 1f) * h / 2f).coerceAtLeast(0f)
+        return Offset(raw.x.coerceIn(-maxX, maxX), raw.y.coerceIn(-maxY, maxY))
+    }
+
+    fun resetZoom() {
+        zoomScale = 1f
+        zoomOffset = Offset.Zero
+    }
+
+    fun transformZoom(centroid: Offset, pan: Offset, zoomFactor: Float) {
+        val newScale = (zoomScale * zoomFactor).coerceIn(1f, 5f)
+        val c = centroid - Offset(previewSize.width / 2f, previewSize.height / 2f)
+        val raw = c - (c - zoomOffset) * (newScale / zoomScale) + pan
+        if (newScale <= 1.01f) {
+            resetZoom()
+        } else {
+            zoomScale = newScale
+            zoomOffset = clampZoomOffset(raw, newScale)
+        }
+    }
 
     val exoPlayer = remember(reportCase.sourceVideoUri) {
         ExoPlayer.Builder(context).build().apply {
@@ -358,7 +401,7 @@ private fun VideoAndTrimTab(
             return@Column
         }
 
-        // Video Player + Touch-Drag Plate Crop Overlay
+        // Video Player + Pinch/Double-Tap Zoom + Touch-Drag Plate Crop Overlay
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -366,17 +409,64 @@ private fun VideoAndTrimTab(
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black)
                 .onSizeChanged { previewSize = it }
+                .then(
+                    if (!cropMode) {
+                        Modifier
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    do {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val fingers = event.changes.count { it.pressed }
+                                        if (fingers >= 2 || (fingers == 1 && zoomScale > 1.01f)) {
+                                            val z = event.calculateZoom()
+                                            val p = event.calculatePan()
+                                            if (z != 1f || p != Offset.Zero) {
+                                                transformZoom(event.calculateCentroid(useCurrent = true), p, z)
+                                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            }
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onDoubleTap = { at ->
+                                        if (zoomScale > 1.01f) resetZoom() else transformZoom(at, Offset.Zero, 2.5f)
+                                    }
+                                )
+                            }
+                    } else {
+                        Modifier
+                    }
+                )
         ) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    PlayerView(ctx).apply {
+                    (LayoutInflater.from(ctx).inflate(R.layout.player_view_texture, null) as PlayerView).apply {
                         player = exoPlayer
                         useController = false
+                        val cornerRadiusPx = 12f * ctx.resources.displayMetrics.density
+                        clipChildren = true
+                        clipToPadding = true
+                        clipToOutline = true
+                        outlineProvider = object : ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: Outline) {
+                                outline.setRoundRect(0, 0, view.width, view.height, cornerRadiusPx)
+                            }
+                        }
+                        playerViewRef = this
                     }
                 },
                 update = { view ->
                     if (view.player !== exoPlayer) view.player = exoPlayer
+                    view.videoSurfaceView?.apply {
+                        scaleX = zoomScale
+                        scaleY = zoomScale
+                        translationX = zoomOffset.x
+                        translationY = zoomOffset.y
+                    }
                 }
             )
 
@@ -465,6 +555,25 @@ private fun VideoAndTrimTab(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                 )
             }
+
+            // Zoom badge / reset pill
+            if (!cropMode) {
+                Surface(
+                    color = Color(0xAA000000),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .then(if (zoomScale > 1.01f) Modifier.clickable { resetZoom() } else Modifier)
+                ) {
+                    Text(
+                        text = if (zoomScale > 1.01f) "${"%.1f".format(zoomScale)}× 還原" else "雙指 / 點兩下放大",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
         }
 
         // Precision Frame Scrub Controls
@@ -520,6 +629,7 @@ private fun VideoAndTrimTab(
             FilledTonalButton(
                 onClick = {
                     exoPlayer.pause()
+                    if (!cropMode) resetZoom()
                     cropMode = !cropMode
                 },
                 modifier = Modifier.weight(1f)

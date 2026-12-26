@@ -25,6 +25,7 @@ class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
 
     fun createCaseFromVideo(
         videoUri: Uri,
+        extraVideoUris: List<Uri> = emptyList(),
         isTemporaryShare: Boolean = false,
         moment: VideoMoment? = null,
         onCreated: (Long) -> Unit
@@ -39,18 +40,28 @@ class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
             ).withMoment(moment)
             val id = app.repository.saveCase(initialCase)
 
-            // ACTION_SEND grants are temporary and expire on process restart; copy to app-private storage
-            if (isTemporaryShare) {
-                val ext = displayName.substringAfterLast('.', "mp4")
-                val copied = app.evidencePackager.persistSharedSourceVideo(videoUri, id, ext)
-                if (copied != null) {
-                    app.repository.saveCase(
-                        initialCase.copy(
-                            id = id,
-                            sourceVideoUri = Uri.fromFile(copied).toString()
-                        )
-                    )
+            // ACTION_SEND / ACTION_SEND_MULTIPLE grants are temporary and expire on process restart; copy to private storage
+            if (isTemporaryShare || extraVideoUris.isNotEmpty()) {
+                val primaryUriStr = if (isTemporaryShare) {
+                    val ext = displayName.substringAfterLast('.', "mp4")
+                    val copied = app.evidencePackager.persistSharedSourceVideo(videoUri, id, ext)
+                    if (copied != null) Uri.fromFile(copied).toString() else initialCase.sourceVideoUri
+                } else {
+                    initialCase.sourceVideoUri
                 }
+                val extraPaths = withContext(Dispatchers.IO) {
+                    extraVideoUris.take(ReportCase.MAX_PORTAL_FILES - 1).mapNotNull { extraUri ->
+                        val extraName = app.dashcamAnalyzer.queryDisplayName(extraUri)
+                        app.evidencePackager.copyExtraEvidenceVideo(extraUri, id, extraName)?.absolutePath
+                    }
+                }
+                app.repository.saveCase(
+                    initialCase.copy(
+                        id = id,
+                        sourceVideoUri = primaryUriStr,
+                        extraVideoPaths = extraPaths
+                    )
+                )
             }
             onCreated(id)
         }

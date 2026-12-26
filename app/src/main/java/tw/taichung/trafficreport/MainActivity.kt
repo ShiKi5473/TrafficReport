@@ -8,12 +8,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
+import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.VideoMoment
 import tw.taichung.trafficreport.ui.navigation.AppNavHost
 import tw.taichung.trafficreport.ui.theme.TaichungTrafficTheme
 
-/** A video another app shared with us, and the moment it was showing if it told us. */
-data class SharedVideo(val uri: Uri, val moment: VideoMoment?)
+/** One or more videos another app shared with us, and the moment it was showing if it told us. */
+data class SharedVideo(
+    val uri: Uri,
+    val extraUris: List<Uri> = emptyList(),
+    val moment: VideoMoment? = null
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -45,17 +50,33 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("video/") == true) {
-            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        if (intent?.type?.startsWith("video/") != true) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    pendingSharedVideo.value = SharedVideo(uri, emptyList(), readMoment(intent))
+                    // Clear consumed ACTION_SEND so config changes or restarts never recreate duplicate cases
+                    setIntent(Intent(Intent.ACTION_MAIN))
+                }
             }
-            if (uri != null) {
-                pendingSharedVideo.value = SharedVideo(uri, readMoment(intent))
-                // Clear consumed ACTION_SEND so config changes or restarts never recreate duplicate cases
-                setIntent(Intent(Intent.ACTION_MAIN))
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val rawList: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                val uris = rawList.orEmpty().filterNotNull().take(ReportCase.MAX_PORTAL_FILES)
+                if (uris.isNotEmpty()) {
+                    pendingSharedVideo.value = SharedVideo(uris.first(), uris.drop(1), readMoment(intent))
+                    setIntent(Intent(Intent.ACTION_MAIN))
+                }
             }
         }
     }
