@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -64,11 +65,14 @@ import tw.taichung.trafficreport.data.model.CaseStatus
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ViolationCatalog
 import tw.taichung.trafficreport.ui.viewmodel.CaseListViewModel
+import tw.taichung.trafficreport.ui.viewmodel.UpdateUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: CaseListViewModel,
+    updateState: UpdateUiState = UpdateUiState(),
+    onOpenUpdateDialog: () -> Unit = {},
     onOpenCase: (Long) -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -128,6 +132,44 @@ fun HomeScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Optional New Version Available Banner
+            updateState.availableRelease?.let { release ->
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenUpdateDialog)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "發現新版本 ${release.tagName} 可下載更新",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    "點此查看更新內容並一鍵安裝（目前 v${updateState.currentVersion}）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Hero import card
             item {
                 Card(

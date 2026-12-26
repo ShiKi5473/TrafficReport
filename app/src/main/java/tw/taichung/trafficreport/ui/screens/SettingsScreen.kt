@@ -39,17 +39,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import tw.taichung.trafficreport.BuildConfig
 import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.ui.viewmodel.SettingsViewModel
+import tw.taichung.trafficreport.ui.viewmodel.UpdateViewModel
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    updateViewModel: UpdateViewModel,
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    val updateState by updateViewModel.uiState.collectAsState()
     val profile = state.profile
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -57,6 +68,12 @@ fun SettingsScreen(
         val msg = state.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.dismissSnackbar()
+    }
+
+    LaunchedEffect(updateState.statusMessage) {
+        val msg = updateState.statusMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        updateViewModel.clearStatusMessage()
     }
 
     val idNotBlank = profile.nationalId.isNotBlank()
@@ -202,6 +219,68 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("清除本機檢舉人個資", color = MaterialTheme.colorScheme.error)
+            }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(4.dp))
+
+            Text("應用程式版本與自動更新", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("目前版本：v${updateState.currentVersion}", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "更新來源：GitHub (${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("啟動時自動檢查更新", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "每 6 小時自動檢查 GitHub Releases 是否有新版 APK",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = updateState.autoCheckEnabled,
+                            onCheckedChange = { updateViewModel.setAutoCheckEnabled(it) }
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { updateViewModel.checkNowManual() },
+                        enabled = !updateState.isChecking,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (updateState.isChecking) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("檢查中...")
+                        } else {
+                            Icon(Icons.Default.SystemUpdate, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("立即檢查 GitHub 新版本")
+                        }
+                    }
+                }
             }
         }
     }

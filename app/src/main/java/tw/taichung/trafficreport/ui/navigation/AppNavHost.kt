@@ -3,6 +3,8 @@ package tw.taichung.trafficreport.ui.navigation
 import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -10,6 +12,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import tw.taichung.trafficreport.TrafficReportApp
+import tw.taichung.trafficreport.ui.components.UpdateDialog
 import tw.taichung.trafficreport.ui.screens.CaseEditorScreen
 import tw.taichung.trafficreport.ui.screens.HomeScreen
 import tw.taichung.trafficreport.ui.screens.PortalWebViewScreen
@@ -17,6 +20,7 @@ import tw.taichung.trafficreport.ui.screens.SettingsScreen
 import tw.taichung.trafficreport.ui.viewmodel.CaseListViewModel
 import tw.taichung.trafficreport.ui.viewmodel.EditorViewModel
 import tw.taichung.trafficreport.ui.viewmodel.SettingsViewModel
+import tw.taichung.trafficreport.ui.viewmodel.UpdateViewModel
 
 @Composable
 fun AppNavHost(
@@ -26,6 +30,13 @@ fun AppNavHost(
 ) {
     val navController = rememberNavController()
     val listViewModel: CaseListViewModel = viewModel(factory = CaseListViewModel.Factory(app))
+    val updateViewModel: UpdateViewModel = viewModel(factory = UpdateViewModel.Factory(app))
+    val updateState by updateViewModel.uiState.collectAsState()
+
+    // Automatically check GitHub Releases on app startup (respects 6h throttle & user preference)
+    LaunchedEffect(Unit) {
+        updateViewModel.checkOnStartupIfDue()
+    }
 
     // Copy temporary ACTION_SEND video into app-private storage and jump straight into editor
     LaunchedEffect(sharedVideoUri) {
@@ -41,6 +52,8 @@ fun AppNavHost(
         composable("home") {
             HomeScreen(
                 viewModel = listViewModel,
+                updateState = updateState,
+                onOpenUpdateDialog = { updateViewModel.openUpdateDialog() },
                 onOpenCase = { id -> navController.navigate("editor/$id") },
                 onOpenSettings = { navController.navigate("settings") }
             )
@@ -78,8 +91,12 @@ fun AppNavHost(
             val settingsVm: SettingsViewModel = viewModel(factory = SettingsViewModel.Factory(app))
             SettingsScreen(
                 viewModel = settingsVm,
+                updateViewModel = updateViewModel,
                 onBack = { navController.popBackStack() }
             )
         }
     }
+
+    // Shared GitHub Release update dialog
+    UpdateDialog(state = updateState, viewModel = updateViewModel)
 }
