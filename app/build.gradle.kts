@@ -12,8 +12,8 @@ android {
         applicationId = "tw.taichung.trafficreport"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"ShiKi5473\"")
         buildConfigField("String", "GITHUB_REPO", "\"TrafficReport\"")
