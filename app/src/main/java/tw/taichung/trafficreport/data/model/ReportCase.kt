@@ -110,12 +110,12 @@ data class ReportCase(
         }
 
     /**
-     * 依據道交條例第7條之1：違規行為終了日起 7 日內提出檢舉。
+     * 臺中檢舉官網僅受理今天往前 6 天內（含違規日共 7 日，`min: -6`）。
      * Returns remaining days (>= 0 means valid; < 0 means expired; null if date invalid/blank).
      */
     fun remainingReportDays(today: LocalDate = LocalDate.now(TAIPEI_ZONE)): Long? {
         val parsedDate = parseViolationLocalDate() ?: return null
-        val deadline = runCatching { parsedDate.plusDays(7) }.getOrNull() ?: return null
+        val deadline = runCatching { parsedDate.plusDays(MAX_REPORT_DAYS_BACK) }.getOrNull() ?: return null
         return runCatching { ChronoUnit.DAYS.between(today, deadline) }.getOrNull()
     }
 
@@ -175,7 +175,7 @@ data class ReportCase(
             }
             val rem = remainingReportDays(today)
             if (rem != null && rem < 0) {
-                issues += ValidationIssue("檢舉期限", "已超過法定 7 日檢舉期限（逾期 ${-rem} 天），警方依法將不受理")
+                issues += ValidationIssue("檢舉期限", "已超過檢舉期限（臺中官網僅受理今天往前 6 天內，已逾期 ${-rem} 天），系統將無法送件")
             }
         }
 
@@ -256,6 +256,8 @@ data class ReportCase(
         private val HHMM_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HHmm")
         const val MAX_PORTAL_FILES = 5
         const val MAX_PORTAL_TOTAL_BYTES = 100L * 1024L * 1024L
+        /** Matches the Taichung portal's own date rule (`min: -6`, 7 days inclusive). */
+        const val MAX_REPORT_DAYS_BACK = 6L
 
         fun fromEpochMillisToTaipei(millis: Long): LocalDateTime =
             Instant.ofEpochMilli(millis).atZone(TAIPEI_ZONE).toLocalDateTime()

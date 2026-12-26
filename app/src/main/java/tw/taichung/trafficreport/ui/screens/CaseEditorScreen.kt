@@ -963,9 +963,9 @@ private fun TimeAndLocationTab(
             ) {
                 Text(
                     text = when {
-                        isExpired -> "⚠ 警告：此日期已超過法定 7 日檢舉期限（逾期 ${-rem} 天），送件可能會被不受理。"
-                        rem == 0L -> "⚠ 提醒：今日為 7 日法定檢舉最後期限，請於今日 23:59 前完成送件！"
-                        else -> "✓ 符合 7 日法定檢舉期限（尚餘 $rem 天可送件）"
+                        isExpired -> "⚠ 警告：此日期已超過官網受理期限（今天往前 6 天內，已逾期 ${-rem} 天），無法送件。"
+                        rem == 0L -> "⚠ 提醒：今日為最後檢舉期限（含違規日共 7 日），請於今日 23:59 前完成送件！"
+                        else -> "✓ 符合檢舉期限（官網受理今天往前 6 天內，尚餘 $rem 天可送件）"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isExpired) Color(0xFFC62828) else MaterialTheme.colorScheme.onSecondaryContainer,

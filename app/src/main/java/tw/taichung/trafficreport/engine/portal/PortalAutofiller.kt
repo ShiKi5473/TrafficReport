@@ -58,8 +58,8 @@ class PortalAutofiller(private val eval: suspend (String) -> JSONObject?) {
             notes += "地點備註：App 自動產生的 GPS 提示文字未帶入，請自行確認門牌、路口或地點備註"
         }
         case.parseViolationLocalDate()?.let {
-            if (it.isAfter(today) || it.isBefore(today.minusDays(PORTAL_MAX_DAYS_BACK))) {
-                notes += "違規日期：官網只接受今天起往前 $PORTAL_MAX_DAYS_BACK 天內的日期"
+            if (it.isAfter(today) || it.isBefore(today.minusDays(ReportCase.MAX_REPORT_DAYS_BACK))) {
+                notes += "違規日期：官網只接受今天起往前 ${ReportCase.MAX_REPORT_DAYS_BACK} 天內的日期"
             }
         }
 
@@ -213,9 +213,6 @@ class PortalAutofiller(private val eval: suspend (String) -> JSONObject?) {
         const val MAX_REMARK = 50
         const val MAX_DESCRIPTION = 200
         const val PORTAL_CHANGED_MESSAGE = "官網頁面可能已改版，無法自動帶入，請改用「複製助手」"
-
-        /** The portal's own date rule (`min: -6`). */
-        const val PORTAL_MAX_DAYS_BACK = 6L
 
         private val EXT_SEPARATOR_REGEX = Regex("""(?:#|,|;|轉|分機|ext\.?)""", RegexOption.IGNORE_CASE)
 

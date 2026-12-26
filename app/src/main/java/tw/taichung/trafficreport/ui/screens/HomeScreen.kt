@@ -277,7 +277,7 @@ fun HomeScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "法定 7 日內須送件",
+                        "官網受理 6 天內（含當日 7 日）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -335,7 +335,7 @@ fun HomeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("• 官網：tvrweb.police.taichung.gov.tw", fontWeight = FontWeight.SemiBold)
                     Text("• 上傳規範：合計上限 100MB，最多 5 個檔案（MP4/MOV/JPG/PNG）。")
-                    Text("• 期限：違規終了日起 7 日內提出，影片/截圖須保留清晰原始時間戳記。")
+                    Text("• 期限：違規終了日起含當日 7 日內（官網僅受理今天往前 6 天內），影片/截圖須保留清晰原始時間戳記。")
                     Spacer(Modifier.height(4.dp))
                     Text("以下微罪不開放網路檢舉（請撥 110）：", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
                     ViolationCatalog.NON_REPORTABLE_REMINDERS.forEach { tip ->
@@ -450,7 +450,7 @@ private fun CaseSummaryCard(
 
                 if (remainingDays != null && reportCase.status != CaseStatus.SUBMITTED && reportCase.status != CaseStatus.ARCHIVED) {
                     val (bg, fg, label) = when {
-                        remainingDays < 0 -> Triple(Color(0xFFFFEBEE), Color(0xFFC62828), "已逾 7 日期限")
+                        remainingDays < 0 -> Triple(Color(0xFFFFEBEE), Color(0xFFC62828), "已逾受理期限")
                         remainingDays == 0L -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "急！今日截止")
                         remainingDays <= 2 -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "急！剩 $remainingDays 天")
                         else -> Triple(Color(0xFFE8F5E9), Color(0xFF1B5E20), "剩餘 $remainingDays 天")

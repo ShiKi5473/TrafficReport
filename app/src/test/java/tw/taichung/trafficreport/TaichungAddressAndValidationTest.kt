@@ -94,8 +94,19 @@ class TaichungAddressAndValidationTest {
             exportedVideoPath = "/tmp/clip.mp4",
             exportedVideoSizeBytes = 80L * 1024L * 1024L
         )
-        assertEquals(4L, validCase.remainingReportDays(today))
+        assertEquals(3L, validCase.remainingReportDays(today))
         assertTrue(validCase.validateForTaichungPortal(today).isEmpty())
+
+        // Portal boundary (`min: -6`): 6 days ago is still valid (0 days left); 7 days ago is expired (-1)
+        val sixDaysAgo = validCase.copy(violationDate = "2026-12-20")
+        assertEquals(0L, sixDaysAgo.remainingReportDays(today))
+        assertFalse(sixDaysAgo.isExpired(today))
+        assertTrue(sixDaysAgo.validateForTaichungPortal(today).none { it.field == "檢舉期限" })
+
+        val sevenDaysAgo = validCase.copy(violationDate = "2026-12-19")
+        assertEquals(-1L, sevenDaysAgo.remainingReportDays(today))
+        assertTrue(sevenDaysAgo.isExpired(today))
+        assertTrue(sevenDaysAgo.validateForTaichungPortal(today).any { it.field == "檢舉期限" && it.isBlocking })
 
         // Combined package (video + snapshots) exceeding 100MB must be blocked
         val over100MbIssues = validCase.validateForTaichungPortal(
