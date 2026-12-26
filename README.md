@@ -15,6 +15,7 @@
    - 採用 **AndroidX Media3 (ExoPlayer + Transformer)** 直接呼叫手機硬體 H.264 編碼器剪輯，支援 `-5s / -0.5s / +0.5s / +5s` 精準微調。
    - **鎖定違規秒數一鍵同步**：按一下即可將目前播放秒數同步更新發生時間、GPS 軌跡位置與前後預設剪輯區間（預設前後 10 秒）。
    - **智慧位元率控管**：依據臺中檢舉系統規範（合計上限 100 MB、最多 5 個檔案），自動計算高畫質且不超標的位元率（確保車牌與時間浮水印清晰可辨），並可擷取最多 4 張**未修圖原始截圖**，同時匯出備份到手機 `Movies/TaichungTrafficReport` 與 `Pictures/TaichungTrafficReport`。
+   - **前後鏡頭一起剪**：檔名看得出是同一段錄影的前、後鏡頭時，剪輯會把兩支剪成相同區間，並一起控制在 100 MB 內（區間太長、預估會超過時，剪輯前會先提醒）。官網不接受的格式（例如行車記錄器的 `.TS` 原檔）會轉成 MP4，轉檔前不會附上官網。
 
 3. **2024 修法後臺中可檢舉項目庫 & 官網內建填表助手**
    - 內建《道路交通管理處罰條例》第7條之1 現行開放檢舉分類（未打方向燈、闖紅燈、不禮讓行人、跨越雙黃/雙白線、逆向、台74線違規行駛路肩、嚴重違停等）及「8 大微罪不開放檢舉（請撥 110）」防呆提醒。
@@ -28,7 +29,7 @@
    - 檢舉人個人資料（姓名、身分證字號、電話、Email、地址）使用 **Android Keystore AES-256-GCM** 硬體金鑰加密存於本機，不設任何雲端伺服器、不上傳個資。
    - **GitHub Releases 自動更新**：App 啟動時每 6 小時自動檢查 GitHub Releases 是否有新版 APK（亦可在「設定 → 立即檢查 GitHub 新版本」手動觸發），驗證 HTTPS 官方網域與 SHA-256 後直接下載並呼叫 Android 安裝器原地升級。
    - 支援從相簿或檔案管理器直接「分享影片」到本 App，自動建立草稿並開始解析。
-   - 與行車記錄器 App [Recora](https://github.com/ShiKi5473/Recora) 連動：播放時停在違規的那一刻，按「更多 → 交通違規檢舉」，就會帶著該時刻、錄影時間與 GPS 座標建立案件。
+   - 與行車記錄器 App [Recora](https://github.com/ShiKi5473/Recora) 連動：播放時停在違規的那一刻，按「更多 → 交通違規檢舉」，就會帶著該時刻、錄影時間與 GPS 座標建立案件，也可以前後鏡頭一起帶入。
 
 ---
 
@@ -72,6 +73,8 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 - `RELEASE_KEYSTORE_BASE64`：keystore 檔案的 Base64
 - `RELEASE_KEYSTORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`
+
+發版順序：更新 `versionCode` 與 `versionName` → 推送 `main` → 等 CI 通過 → 再推送 `v*` 標籤。
 
 本機要簽章時，另以環境變數 `RELEASE_KEYSTORE_PATH` 指定 keystore 路徑，其餘 3 項同名。
 

@@ -30,6 +30,10 @@ import tw.taichung.trafficreport.engine.dashcam.DashcamAnalyzer
 import tw.taichung.trafficreport.engine.dashcam.Mp4GpsExtractor
 import tw.taichung.trafficreport.engine.dashcam.NmeaParser
 import tw.taichung.trafficreport.engine.geo.TaichungAddressParser
+import tw.taichung.trafficreport.engine.media.EvidenceVideo
+import tw.taichung.trafficreport.engine.media.ExportStep
+import tw.taichung.trafficreport.engine.media.ImportException
+import tw.taichung.trafficreport.engine.media.PackageStatus
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDateTime
@@ -39,12 +43,16 @@ import java.time.temporal.ChronoUnit
 data class EditorUiState(
     val reportCase: ReportCase = ReportCase(),
     val profile: ReporterProfile = ReporterProfile(),
-    val totalPackageBytes: Long = 0L,
+    val packageStatus: PackageStatus = PackageStatus(),
     val isLoading: Boolean = true,
     val isAnalyzing: Boolean = false,
     val analyzeStage: String = "",
     val isTrimming: Boolean = false,
     val trimProgress: Float = 0f,
+    /** Which of several videos is being exported, put before the percentage; blank for a single one. */
+    val trimStage: String = "",
+    /** Progress of videos being added to the case; blank when there are none. */
+    val videoCopyStage: String = "",
     val isGeocoding: Boolean = false,
     val isRunningCropOcr: Boolean = false,
     val gpsTrack: List<GpsTrackPoint> = emptyList(),
@@ -72,6 +80,8 @@ class EditorViewModel(
     private var analysisJob: Job? = null
     private var syncJob: Job? = null
     private var geocodeJob: Job? = null
+    private var packageJob: Job? = null
+    private var exportJob: Job? = null
 
     init {
         // Serialized persistence consumer
@@ -112,19 +122,12 @@ class EditorViewModel(
         viewModelScope.launch {
             val profile = app.profileStore.getProfileOnce()
             val loaded = app.repository.getCaseById(caseId) ?: ReportCase(id = caseId)
-            val totalBytes = withContext(Dispatchers.IO) {
-                app.evidencePackager.calculateTotalPackageBytes(
-                    videoPath = loaded.exportedVideoPath,
-                    snapshotPaths = loaded.snapshotPaths,
-                    sourceVideoUri = loaded.sourceVideoUri,
-                    extraVideoPaths = loaded.extraVideoPaths
-                )
-            }
+            val packageStatus = app.evidencePackager.packageStatus(loaded)
             _uiState.update {
                 it.copy(
                     reportCase = loaded,
                     profile = profile,
-                    totalPackageBytes = totalBytes,
+                    packageStatus = packageStatus,
                     isLoading = false
                 )
             }
@@ -157,26 +160,24 @@ class EditorViewModel(
         saveChannel.trySend(nextState.reportCase)
     }
 
-    private fun refreshTotalPackageBytes() {
-        val cur = _uiState.value.reportCase
-        viewModelScope.launch(Dispatchers.IO) {
-            val bytes = app.evidencePackager.calculateTotalPackageBytes(
-                videoPath = cur.exportedVideoPath,
-                snapshotPaths = cur.snapshotPaths,
-                sourceVideoUri = cur.sourceVideoUri,
-                extraVideoPaths = cur.extraVideoPaths
-            )
-            _uiState.update { it.copy(totalPackageBytes = bytes) }
+    private fun refreshPackageStatus() {
+        packageJob?.cancel()
+        packageJob = viewModelScope.launch {
+            val status = app.evidencePackager.packageStatus(_uiState.value.reportCase)
+            _uiState.update { it.copy(packageStatus = status) }
         }
     }
 
     fun attachNewVideo(uri: Uri) {
         analysisJob?.cancel()
         syncJob?.cancel()
+        exportJob?.cancel()
         viewModelScope.launch {
             val name = withContext(Dispatchers.IO) {
                 app.dashcamAnalyzer.queryDisplayName(uri)
             }
+            exportJob?.join()
+            app.evidencePackager.deleteClipsCutWithMain(_uiState.value.reportCase)
             updateCase {
                 it.copy(
                     sourceVideoUri = uri.toString(),
@@ -189,7 +190,7 @@ class EditorViewModel(
                     exportedVideoSizeBytes = 0L
                 )
             }
-            refreshTotalPackageBytes()
+            refreshPackageStatus()
             runAutoAnalysis()
         }
     }
@@ -237,19 +238,7 @@ class EditorViewModel(
                         anchorOverrideMs ?: old.violationAnchorMs.takeIf { it > 0L }
                     )
 
-                    val (nextStart, nextEnd) = if (duration <= 0L) {
-                        old.trimStartMs to old.trimEndMs
-                    } else {
-                        val maxEnd = duration.coerceAtLeast(1000L)
-                        if (old.trimEndMs > old.trimStartMs && old.trimEndMs <= maxEnd) {
-                            old.trimStartMs.coerceIn(0L, (maxEnd - 1000L).coerceAtLeast(0L)) to
-                                old.trimEndMs.coerceIn(1000L, maxEnd)
-                        } else {
-                            val s = (anchor - padMs).coerceAtLeast(0L)
-                            val e = (anchor + padMs).coerceAtMost(maxEnd).coerceAtLeast((s + 1000L).coerceAtMost(maxEnd))
-                            s to e
-                        }
-                    }
+                    val (nextStart, nextEnd) = trimRangeAround(old, anchor, duration, padMs)
 
                     val ts = result.extractedTimestamp?.dateTime
                     val nextDate = if (old.violationDate.isBlank() && ts != null) ts.format(dateFmt) else old.violationDate
@@ -262,7 +251,7 @@ class EditorViewModel(
                     val nextVType = if (old.platePart1.isBlank() && topPlate != null) topPlate.inferredVehicleType else old.vehicleType
 
                     old.copy(
-                        videoDurationMs = duration,
+                        videoDurationMs = if (duration > 0L) duration else old.videoDurationMs,
                         violationAnchorMs = anchor,
                         trimStartMs = nextStart,
                         trimEndMs = nextEnd,
@@ -568,7 +557,7 @@ class EditorViewModel(
             )
             if (file != null) {
                 updateCase { old -> old.copy(snapshotPaths = old.snapshotPaths + file.absolutePath) }
-                refreshTotalPackageBytes()
+                refreshPackageStatus()
                 _uiState.update { it.copy(bannerMessage = "已擷取未修圖原始截圖（${formatMs(timeMs)}）") }
             } else {
                 _uiState.update { it.copy(bannerMessage = "擷取截圖失敗，請換一個影格再試") }
@@ -587,110 +576,99 @@ class EditorViewModel(
         val selected = uris.take(remainingSlots)
         val skipped = uris.size - selected.size
         viewModelScope.launch {
-            val addedPaths = withContext(Dispatchers.IO) {
-                selected.mapNotNull { uri ->
-                    val name = app.dashcamAnalyzer.queryDisplayName(uri)
-                    app.evidencePackager.copyExtraEvidenceVideo(uri, current.id, name)?.absolutePath
+            var addedCount = 0
+            val problems = mutableListOf<String>()
+            selected.forEachIndexed { index, uri ->
+                _uiState.update { it.copy(videoCopyStage = "正在加入影片（${index + 1} / ${selected.size}），完成前請留在本案件…") }
+                try {
+                    val path = app.evidencePackager.copyExtraEvidenceVideo(uri, current.id).absolutePath
+                    // One by one, so that leaving the case halfway keeps the ones already copied
+                    updateCase { old -> old.copy(extraVideoPaths = old.extraVideoPaths + path) }
+                    addedCount++
+                } catch (e: ImportException) {
+                    problems += e.message.orEmpty()
                 }
             }
-            if (addedPaths.isEmpty()) {
-                _uiState.update { it.copy(bannerMessage = "無法讀取所選影片，請再試一次") }
+            _uiState.update { it.copy(videoCopyStage = "") }
+            if (addedCount == 0) {
+                _uiState.update { it.copy(bannerMessage = "沒有加入影片：${problems.joinToString("；")}") }
                 return@launch
             }
-            val updated = updateCaseAndReturn { old ->
-                old.copy(extraVideoPaths = old.extraVideoPaths + addedPaths)
+            refreshPackageStatus()
+            packageJob?.join()
+            val status = _uiState.value.packageStatus
+            val message = buildString {
+                append("已加入 $addedCount 支佐證影片")
+                if (problems.isNotEmpty()) append("，${problems.size} 支沒有加入：${problems.joinToString("；")}")
+                if (skipped > 0) append("（已略過 $skipped 檔以符合 5 檔上限）")
+                if (status.hasPendingExtras) {
+                    append("，請再按一次「剪輯 MP4」處理")
+                } else if (status.totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES) {
+                    append("，⚠ 合計超過 100MB 上限")
+                }
             }
-            val totalBytes = withContext(Dispatchers.IO) {
-                app.evidencePackager.calculateTotalPackageBytes(
-                    videoPath = updated.exportedVideoPath,
-                    snapshotPaths = updated.snapshotPaths,
-                    sourceVideoUri = updated.sourceVideoUri,
-                    extraVideoPaths = updated.extraVideoPaths
-                )
-            }
-            val overLimit = totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES
-            val skipNote = if (skipped > 0) "（已略過 $skipped 檔以符合 5 檔上限）" else ""
-            val sizeNote = if (overLimit) "，⚠ 合計超過 100MB 上限" else ""
-            _uiState.update {
-                it.copy(
-                    totalPackageBytes = totalBytes,
-                    bannerMessage = "已加入 ${addedPaths.size} 支佐證影片$skipNote$sizeNote"
-                )
-            }
+            _uiState.update { it.copy(bannerMessage = message) }
         }
-    }
-
-    private fun updateCaseAndReturn(transform: (ReportCase) -> ReportCase): ReportCase {
-        val nextState = _uiState.updateAndGet { st ->
-            st.copy(reportCase = transform(st.reportCase))
-        }
-        lastDirtyCase = nextState.reportCase
-        saveChannel.trySend(nextState.reportCase)
-        return nextState.reportCase
     }
 
     fun removeExtraEvidenceVideo(path: String) {
         updateCase { old -> old.copy(extraVideoPaths = old.extraVideoPaths.filterNot { it == path }) }
+        refreshPackageStatus()
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { File(path).delete() }
-            refreshTotalPackageBytes()
+            File(path).delete()
+            app.evidencePackager.clipFileFor(path).delete()
         }
     }
 
     fun removeSnapshot(path: String) {
         updateCase { old -> old.copy(snapshotPaths = old.snapshotPaths.filterNot { it == path }) }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { File(path).delete() }
-            refreshTotalPackageBytes()
-        }
+        refreshPackageStatus()
+        viewModelScope.launch(Dispatchers.IO) { File(path).delete() }
     }
 
+    /**
+     * Cuts the primary video to the chosen range. Extra videos go along: the other camera of the same recording is cut
+     * to the same range, and any other video the portal refuses is converted to MP4 at full length.
+     */
     fun exportTrimmedVideo(alsoSaveToGallery: Boolean = true) {
         val state = _uiState.value
         val current = state.reportCase
         if (current.sourceVideoUri.isBlank()) return
         if (state.isTrimming) return
+        if (current.trimEndMs <= current.trimStartMs) {
+            _uiState.update { it.copy(bannerMessage = "還沒有剪輯區間，請等影片解析完成，或先在「影片與截圖」選好區間") }
+            return
+        }
 
-        viewModelScope.launch {
-            _uiState.update { it.copy(isTrimming = true, trimProgress = 0.02f) }
+        exportJob = viewModelScope.launch {
+            _uiState.update { it.copy(isTrimming = true, trimProgress = 0.02f, trimStage = "") }
             try {
-                val outDir = app.evidencePackager.caseEvidenceDir(current.id)
-                val safePlate = current.fullPlate.replace(Regex("""[^A-Za-z0-9\-]"""), "").ifBlank { "CLIP" }
-                val safeDate = current.violationDate.replace("-", "").ifBlank { "VIDEO" }
-                val outFile = File(outDir, "TC_${safeDate}_${safePlate}.mp4")
-
-                // Delete any previous exported clip with a different name so orphaned MP4s don't pile up
-                val oldExportPath = current.exportedVideoPath
-                if (oldExportPath.isNotBlank() && oldExportPath != outFile.absolutePath) {
-                    withContext(Dispatchers.IO) { runCatching { File(oldExportPath).delete() } }
+                val packager = app.evidencePackager
+                val status = packager.packageStatus(current)
+                val extrasToExport = status.extras.filterValues { it.isRemadeByExport }
+                val videoCount = 1 + extrasToExport.size
+                val budgetMb = status.budgetPerVideoMb(state.profile.targetMaxVideoSizeMb)
+                fun reportProgress(index: Int, progress: Float) = _uiState.update {
+                    it.copy(
+                        trimProgress = (index + progress) / videoCount,
+                        trimStage = if (videoCount > 1) "第 ${index + 1} / $videoCount 支 · " else ""
+                    )
                 }
 
+                val safePlate = current.fullPlate.replace(Regex("""[^A-Za-z0-9\-]"""), "").ifBlank { "CLIP" }
+                val safeDate = current.violationDate.replace("-", "").ifBlank { "VIDEO" }
+                val baseName = "TC_${safeDate}_$safePlate"
+                val outFile = File(packager.caseEvidenceDir(current.id), "$baseName.mp4")
                 val res = app.videoTrimmer.trimVideo(
                     sourceUri = Uri.parse(current.sourceVideoUri),
                     startMs = current.trimStartMs,
                     endMs = current.trimEndMs,
                     outputFile = outFile,
-                    targetMaxSizeMb = state.profile.targetMaxVideoSizeMb,
-                    onProgress = { p -> _uiState.update { it.copy(trimProgress = p) } }
+                    targetMaxSizeMb = budgetMb,
+                    // They would show another range than the new primary clip, even if this export stops halfway
+                    beforeReplace = { packager.deleteClipsCutWithMain(current) },
+                    onProgress = { p -> reportProgress(0, p) }
                 )
-
-                var gallerySaved = false
-                if (alsoSaveToGallery) {
-                    val savedVideoUri = app.evidencePackager.saveVideoToPublicGallery(
-                        res.outputFile,
-                        outFile.name
-                    )
-                    // Read fresh snapshot list in case user added/removed snapshots during export
-                    val latestSnapshots = _uiState.value.reportCase.snapshotPaths
-                    latestSnapshots.forEachIndexed { idx, snapPath ->
-                        app.evidencePackager.saveImageToPublicGallery(
-                            File(snapPath),
-                            "TC_${safeDate}_${safePlate}_pic${idx + 1}.jpg"
-                        )
-                    }
-                    gallerySaved = savedVideoUri != null
-                }
-
                 updateCase { old ->
                     old.copy(
                         exportedVideoPath = res.outputFile.absolutePath,
@@ -698,28 +676,78 @@ class EditorViewModel(
                         status = if (old.status == CaseStatus.DRAFT) CaseStatus.READY_TO_SUBMIT else old.status
                     )
                 }
-                refreshTotalPackageBytes()
 
-                val sizeText = app.evidencePackager.formatBytesReadable(res.fileSizeBytes)
-                val galleryHint = if (gallerySaved) "，並已同步存入手機相簿/Movies/TaichungTrafficReport" else ""
-                _uiState.update {
-                    it.copy(
-                        isTrimming = false,
-                        trimProgress = 1f,
-                        bannerMessage = "剪輯完成！檔案大小 $sizeText$galleryHint"
-                    )
+                // Delete the previous export if it has a different name so orphaned MP4s don't pile up
+                val oldExportPath = current.exportedVideoPath
+                if (oldExportPath.isNotBlank() && oldExportPath != outFile.absolutePath) {
+                    withContext(Dispatchers.IO) { File(oldExportPath).delete() }
                 }
+                refreshPackageStatus()
+
+                val clips = mutableListOf(res.outputFile)
+                val failedExtras = mutableListOf<String>()
+                extrasToExport.entries.forEachIndexed { index, (path, video) ->
+                    fun isStillInCase() = path in _uiState.value.reportCase.extraVideoPaths
+                    if (!isStillInCase()) return@forEachIndexed
+                    val clip = packager.clipFileFor(path)
+                    try {
+                        exportExtraVideo(path, video, clip, current, budgetMb) { p -> reportProgress(index + 1, p) }
+                        if (isStillInCase()) clips += clip else withContext(Dispatchers.IO) { clip.delete() }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        if (isStillInCase()) failedExtras += video.label
+                    }
+                }
+
+                var gallerySaved = false
+                if (alsoSaveToGallery) {
+                    gallerySaved = clips.mapIndexed { index, clip ->
+                        val name = if (index == 0) baseName else "${baseName}_video${index + 1}"
+                        packager.saveVideoToPublicGallery(clip, "$name.mp4") != null
+                    }.all { it }
+                    // Read fresh snapshot list in case user added/removed snapshots during export
+                    _uiState.value.reportCase.snapshotPaths.forEachIndexed { idx, snapPath ->
+                        packager.saveImageToPublicGallery(File(snapPath), "${baseName}_pic${idx + 1}.jpg")
+                    }
+                }
+                refreshPackageStatus()
+
+                val sizeText = packager.formatBytesReadable(withContext(Dispatchers.IO) { clips.sumOf { it.length() } })
+                val message = buildString {
+                    append(if (clips.size > 1) "剪輯完成 ${clips.size} 支，合計 $sizeText" else "剪輯完成！檔案大小 $sizeText")
+                    if (gallerySaved) append("，並已同步存入手機相簿/Movies/TaichungTrafficReport")
+                    if (failedExtras.isNotEmpty()) append("。⚠ 這些影片剪輯失敗：${failedExtras.joinToString("、")}")
+                }
+                _uiState.update { it.copy(trimProgress = 1f, bannerMessage = message) }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _uiState.update {
-                    it.copy(
-                        isTrimming = false,
-                        trimProgress = 0f,
-                        bannerMessage = "硬體剪輯失敗：${e.message ?: "未知錯誤"}"
-                    )
+                    it.copy(trimProgress = 0f, bannerMessage = "硬體剪輯失敗：${e.message ?: "未知錯誤"}")
                 }
+            } finally {
+                _uiState.update { it.copy(isTrimming = false, trimStage = "") }
             }
         }
+    }
+
+    private suspend fun exportExtraVideo(
+        path: String,
+        video: EvidenceVideo,
+        clip: File,
+        reportCase: ReportCase,
+        budgetMb: Int,
+        onProgress: (Float) -> Unit
+    ) {
+        val cutWithMain = video.exportStep == ExportStep.CUT_WITH_MAIN
+        app.videoTrimmer.trimVideo(
+            sourceUri = Uri.fromFile(File(path)),
+            startMs = if (cutWithMain) reportCase.trimStartMs else 0L,
+            endMs = if (cutWithMain) reportCase.trimEndMs else null,
+            outputFile = clip,
+            durationMs = video.durationMs,
+            targetMaxSizeMb = budgetMb,
+            onProgress = onProgress
+        )
     }
 
     fun formatMs(ms: Long): String {
@@ -739,6 +767,18 @@ class EditorViewModel(
             return EditorViewModel(app, caseId) as T
         }
     }
+}
+
+/** The case's own range when it fits the video, else [padMs] on both sides of [anchorMs]. */
+internal fun trimRangeAround(old: ReportCase, anchorMs: Long, durationMs: Long, padMs: Long): Pair<Long, Long> {
+    if (durationMs <= 0L) return old.trimStartMs to old.trimEndMs
+    val maxEnd = durationMs.coerceAtLeast(1000L)
+    // The end may lie a little beyond the video: the player and the system do not always agree on its length
+    if (old.trimEndMs > old.trimStartMs && old.trimStartMs in 0L..(maxEnd - 1000L)) {
+        return old.trimStartMs to old.trimEndMs.coerceIn(old.trimStartMs + 1000L, maxEnd)
+    }
+    val start = (anchorMs - padMs).coerceAtLeast(0L)
+    return start to (anchorMs + padMs).coerceAtMost(maxEnd).coerceAtLeast((start + 1000L).coerceAtMost(maxEnd))
 }
 
 internal data class MomentSyncOutcome(
@@ -784,7 +824,8 @@ internal fun computeMomentSync(
         timeStatus = "時間已更新"
     } else if (moved) {
         val shifted = parseCaseDateTime(old)?.let { prev ->
-            runCatching { prev.plus(positionMs - old.violationAnchorMs, ChronoUnit.MILLIS) }.getOrNull()
+            // The case keeps whole seconds: shifting it by milliseconds could end up a second, and so a minute, early
+            runCatching { prev.plus(positionMs / 1000L - old.violationAnchorMs / 1000L, ChronoUnit.SECONDS) }.getOrNull()
         }
         if (shifted != null) {
             nextDate = shifted.format(SYNC_DATE_FMT)

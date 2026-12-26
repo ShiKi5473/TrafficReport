@@ -10,8 +10,9 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import tw.taichung.trafficreport.SharedVideo
+import tw.taichung.trafficreport.SharedVideos
 import tw.taichung.trafficreport.TrafficReportApp
+import tw.taichung.trafficreport.ui.components.ImportDialog
 import tw.taichung.trafficreport.ui.components.UpdateDialog
 import tw.taichung.trafficreport.ui.screens.CaseEditorScreen
 import tw.taichung.trafficreport.ui.screens.HomeScreen
@@ -25,31 +26,31 @@ import tw.taichung.trafficreport.ui.viewmodel.UpdateViewModel
 @Composable
 fun AppNavHost(
     app: TrafficReportApp,
-    sharedVideo: SharedVideo? = null,
-    onSharedVideoHandled: () -> Unit = {}
+    sharedVideos: SharedVideos? = null,
+    onSharedVideosHandled: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val listViewModel: CaseListViewModel = viewModel(factory = CaseListViewModel.Factory(app))
     val updateViewModel: UpdateViewModel = viewModel(factory = UpdateViewModel.Factory(app))
     val updateState by updateViewModel.uiState.collectAsState()
+    val importState by listViewModel.importState.collectAsState()
 
     // Automatically check GitHub Releases on app startup (respects 6h throttle & user preference)
     LaunchedEffect(Unit) {
         updateViewModel.checkOnStartupIfDue()
     }
 
-    // Copy temporary ACTION_SEND video into app-private storage and jump straight into editor
-    LaunchedEffect(sharedVideo) {
-        if (sharedVideo != null) {
-            listViewModel.createCaseFromVideo(
-                videoUri = sharedVideo.uri,
-                extraVideoUris = sharedVideo.extraUris,
-                isTemporaryShare = true,
-                moment = sharedVideo.moment
-            ) { newId ->
-                onSharedVideoHandled()
-                navController.navigate("editor/$newId")
-            }
+    // Copy shared videos into app-private storage, then jump straight into the editor
+    LaunchedEffect(sharedVideos) {
+        if (sharedVideos != null) {
+            listViewModel.importSharedVideos(sharedVideos)
+            onSharedVideosHandled()
+        }
+    }
+    LaunchedEffect(importState.finishedCaseId) {
+        importState.finishedCaseId?.let { newId ->
+            navController.navigate("editor/$newId")
+            listViewModel.onImportedCaseOpened()
         }
     }
 
@@ -101,6 +102,12 @@ fun AppNavHost(
             )
         }
     }
+
+    ImportDialog(
+        state = importState,
+        onCancel = { listViewModel.cancelImport() },
+        onDismissNotice = { listViewModel.dismissImportNotice() }
+    )
 
     // Shared GitHub Release update dialog
     UpdateDialog(state = updateState, viewModel = updateViewModel)

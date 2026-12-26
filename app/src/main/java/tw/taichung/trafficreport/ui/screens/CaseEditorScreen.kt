@@ -137,7 +137,9 @@ import tw.taichung.trafficreport.data.model.TaichungDistricts
 import tw.taichung.trafficreport.data.model.VehicleType
 import tw.taichung.trafficreport.data.model.ViolationCatalog
 import tw.taichung.trafficreport.data.model.ViolationCategory
+import tw.taichung.trafficreport.engine.media.ExportStep
 import tw.taichung.trafficreport.engine.media.VideoTrimmerEngine
+import tw.taichung.trafficreport.engine.media.dashcamMediaSourceFactory
 import tw.taichung.trafficreport.ui.viewmodel.EditorUiState
 import tw.taichung.trafficreport.ui.viewmodel.EditorViewModel
 import java.io.File
@@ -217,12 +219,13 @@ fun CaseEditorScreen(
                 .padding(innerPadding)
         ) {
             // Live auto-analysis progress strip
-            if (state.isAnalyzing || state.isGeocoding || state.isRunningCropOcr) {
+            if (state.isAnalyzing || state.isGeocoding || state.isRunningCropOcr || state.videoCopyStage.isNotBlank()) {
                 Surface(color = MaterialTheme.colorScheme.primaryContainer) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         Text(
                             text = when {
+                                state.videoCopyStage.isNotBlank() -> state.videoCopyStage
                                 state.isAnalyzing -> state.analyzeStage.ifBlank { "AI 自動解析影片中..." }
                                 state.isRunningCropOcr -> "放大框選區域辨識臺灣車牌中..."
                                 else -> "正在同步 GPS 與反查臺中路段門牌..."
@@ -327,7 +330,7 @@ private fun VideoAndTrimTab(
     }
 
     val exoPlayer = remember(reportCase.sourceVideoUri) {
-        ExoPlayer.Builder(context).build().apply {
+        ExoPlayer.Builder(context, dashcamMediaSourceFactory(context)).build().apply {
             if (reportCase.sourceVideoUri.isNotBlank()) {
                 setMediaItem(MediaItem.fromUri(Uri.parse(reportCase.sourceVideoUri)))
                 prepare()
@@ -700,8 +703,10 @@ private fun VideoAndTrimTab(
                     mutableStateOf(persistedStart..persistedEnd)
                 }
                 val clipDurationMs = (sliderRange.endInclusive - sliderRange.start).toLong().coerceAtLeast(1000L)
-                val estBytes = VideoTrimmerEngine.estimateFileSizeBytes(clipDurationMs, state.profile.targetMaxVideoSizeMb)
-                val estMb = estBytes / (1024.0 * 1024.0)
+                val cutVideoCount = state.packageStatus.cutVideoCount
+                val budgetMb = state.packageStatus.budgetPerVideoMb(state.profile.targetMaxVideoSizeMb)
+                val estMb = cutVideoCount * VideoTrimmerEngine.estimateFileSizeBytes(clipDurationMs, budgetMb) / (1024.0 * 1024.0)
+                val estTotalBytes = state.packageStatus.estimatedBytesAfterExport(clipDurationMs, state.profile.targetMaxVideoSizeMb)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -709,7 +714,8 @@ private fun VideoAndTrimTab(
                 ) {
                     Text("影片剪輯區間", fontWeight = FontWeight.Bold)
                     Text(
-                        "長度 ${clipDurationMs / 1000} 秒 · 預估 ${"%.1f".format(estMb)} MB",
+                        "長度 ${clipDurationMs / 1000} 秒 · 預估 ${"%.1f".format(estMb)} MB" +
+                            if (cutVideoCount > 1) "（$cutVideoCount 支）" else "",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -773,13 +779,28 @@ private fun VideoAndTrimTab(
                     ) { Text("全段", style = MaterialTheme.typography.labelSmall) }
                 }
 
+                if (cutVideoCount > 1) {
+                    Text(
+                        "前後鏡頭是同一段錄影，會一起剪成相同區間",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                if (estTotalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES) {
+                    Text(
+                        "⚠ 剪輯後全部檔案預估 ${"%.1f".format(estTotalBytes / (1024.0 * 1024.0))} MB，超過官網 100 MB 上限，請縮短區間或移除部分檔案",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
                 if (state.isTrimming) {
                     LinearProgressIndicator(
                         progress = { state.trimProgress },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        "硬體加速編碼剪輯中... ${(state.trimProgress * 100).toInt()}%",
+                        "硬體加速編碼剪輯中... ${state.trimStage}${(state.trimProgress * 100).toInt()}%（完成前請留在本案件）",
                         style = MaterialTheme.typography.labelMedium
                     )
                 }
@@ -791,7 +812,7 @@ private fun VideoAndTrimTab(
                 ) {
                     Icon(Icons.Default.ContentCut, null)
                     Spacer(Modifier.width(6.dp))
-                    Text("硬體加速剪輯 MP4（自動控管 < ${state.profile.targetMaxVideoSizeMb}MB）")
+                    Text("硬體加速剪輯 MP4")
                 }
 
                 if (reportCase.exportedVideoPath.isNotBlank()) {
@@ -813,7 +834,7 @@ private fun VideoAndTrimTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val totalCount = reportCase.totalEvidenceFileCount()
-                val totalMb = state.totalPackageBytes / (1024.0 * 1024.0)
+                val totalMb = state.packageStatus.totalBytes / (1024.0 * 1024.0)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -823,7 +844,7 @@ private fun VideoAndTrimTab(
                     Text(
                         "$totalCount / ${ReportCase.MAX_PORTAL_FILES} 檔 · ${"%.1f".format(totalMb)} / 100 MB",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (totalCount > ReportCase.MAX_PORTAL_FILES || state.totalPackageBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES) {
+                        color = if (totalCount > ReportCase.MAX_PORTAL_FILES || state.packageStatus.totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES) {
                             MaterialTheme.colorScheme.error
                         } else {
                             MaterialTheme.colorScheme.primary
@@ -838,23 +859,35 @@ private fun VideoAndTrimTab(
                         style = MaterialTheme.typography.bodySmall
                     )
                 } else if (reportCase.sourceVideoUri.isNotBlank()) {
+                    val needsExport = state.packageStatus.main?.isPortalReady == false
+                    val note = if (needsExport) "原檔，官網不接受此格式，請先剪輯" else "原檔，未剪輯可直接上傳"
                     Text(
-                        "• 主影片（原檔，未剪輯可直接上傳）：${reportCase.sourceVideoName.ifBlank { "原始影片" }}",
-                        style = MaterialTheme.typography.bodySmall
+                        "• 主影片（$note）：${reportCase.sourceVideoName.ifBlank { "原始影片" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (needsExport) MaterialTheme.colorScheme.error else Color.Unspecified
                     )
                 }
 
                 reportCase.extraVideoPaths.forEach { path ->
-                    val f = File(path)
-                    val mb = if (f.exists()) f.length() / (1024.0 * 1024.0) else 0.0
+                    val video = state.packageStatus.extras[path]
+                    val mb = (video?.sizeBytes ?: 0L) / (1024.0 * 1024.0)
+                    val note = when {
+                        video == null -> ""
+                        video.isClip && video.exportStep == ExportStep.CUT_WITH_MAIN -> "（另一鏡頭，已剪輯）"
+                        video.isClip -> "（已轉成 MP4）"
+                        video.exportStep == ExportStep.CUT_WITH_MAIN -> "（另一鏡頭，剪輯時會一起剪）"
+                        video.exportStep == ExportStep.CONVERT_WHOLE -> "（官網不接受此格式，剪輯時會轉成 MP4）"
+                        else -> ""
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "• 其他影片：${f.name}（${"%.2f".format(mb)} MB）",
+                            "• 其他影片$note：${video?.name ?: File(path).name}（${"%.2f".format(mb)} MB）",
                             style = MaterialTheme.typography.bodySmall,
+                            color = if (video?.isPortalReady == false) MaterialTheme.colorScheme.error else Color.Unspecified,
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(
@@ -1373,11 +1406,14 @@ private fun ReviewAndSubmitTab(
     val reportCase = state.reportCase
     val todayTaipei = LocalDate.now(ReportCase.TAIPEI_ZONE)
     val nowTaipei = LocalTime.now(ReportCase.TAIPEI_ZONE)
-    val issues = remember(reportCase, state.totalPackageBytes, todayTaipei) {
+    val issues = remember(reportCase, state.packageStatus, todayTaipei) {
         reportCase.validateForTaichungPortal(
             today = todayTaipei,
             nowTime = nowTaipei,
-            totalPackageBytesOverride = state.totalPackageBytes
+            totalPackageBytesOverride = state.packageStatus.totalBytes,
+            videosToExport = state.packageStatus.videosToExport,
+            uncutVideos = state.packageStatus.uncutVideos,
+            unavailableVideos = state.packageStatus.unavailableVideos
         )
     }
     val blockingIssues = issues.filter { it.isBlocking }
@@ -1444,7 +1480,7 @@ private fun ReviewAndSubmitTab(
                 Text("• 事實說明：${reportCase.violationDescription.ifBlank { "未填" }}")
                 val fileCount = reportCase.totalEvidenceFileCount()
                 val videoCount = reportCase.totalVideoFileCount()
-                val totalMb = state.totalPackageBytes / (1024.0 * 1024.0)
+                val totalMb = state.packageStatus.totalBytes / (1024.0 * 1024.0)
                 Text("• 佐證素材：$fileCount / 5 檔（合計 ${"%.2f".format(totalMb)} / 100 MB：含 $videoCount 支影片與 ${reportCase.snapshotPaths.size} 張截圖）")
                 if (reportCase.portalCaseNumber.isNotBlank()) {
                     Text(
@@ -1456,7 +1492,10 @@ private fun ReviewAndSubmitTab(
             }
         }
 
-        if (reportCase.exportedVideoPath.isBlank() && reportCase.sourceVideoUri.isNotBlank()) {
+        val mainNeedsExport = state.packageStatus.main?.isPortalReady == false
+        if (reportCase.sourceVideoUri.isNotBlank() &&
+            (reportCase.exportedVideoPath.isBlank() || mainNeedsExport || state.packageStatus.hasPendingExtras)
+        ) {
             FilledTonalButton(
                 onClick = { viewModel.exportTrimmedVideo(alsoSaveToGallery = true) },
                 enabled = !state.isTrimming,
@@ -1464,7 +1503,14 @@ private fun ReviewAndSubmitTab(
             ) {
                 Icon(Icons.Default.ContentCut, null)
                 Spacer(Modifier.width(6.dp))
-                Text("剪輯縮短主影片（原檔也可直接上傳）")
+                Text(
+                    when {
+                        state.isTrimming -> "剪輯中… ${state.trimStage}${(state.trimProgress * 100).toInt()}%"
+                        state.packageStatus.hasPendingExtras -> "剪輯 MP4（含其他影片）"
+                        mainNeedsExport -> "剪輯 MP4（官網不接受原檔格式）"
+                        else -> "剪輯縮短主影片（原檔也可直接上傳）"
+                    }
+                )
             }
         }
 
@@ -1487,13 +1533,22 @@ private fun ReviewAndSubmitTab(
                     onOpenPortal()
                 }
             },
+            // The portal would get whatever is finished at that moment
+            enabled = !state.isTrimming && state.videoCopyStage.isBlank(),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
         ) {
             Icon(Icons.AutoMirrored.Filled.Send, null)
             Spacer(Modifier.width(8.dp))
-            Text("開啟臺中警局檢舉官網（內建一鍵帶入）", fontWeight = FontWeight.Bold)
+            Text(
+                when {
+                    state.isTrimming -> "剪輯完成後即可開啟官網"
+                    state.videoCopyStage.isNotBlank() -> "影片加入完成後即可開啟官網"
+                    else -> "開啟臺中警局檢舉官網（內建一鍵帶入）"
+                },
+                fontWeight = FontWeight.Bold
+            )
         }
 
         if (showBlockingWarningDialog) {

@@ -131,6 +131,25 @@ class TaichungAddressAndValidationTest {
     }
 
     @Test
+    fun videosThePortalRefusesBlockTheReport() {
+        val issues = ReportCase().validateForTaichungPortal(videosToExport = listOf("FILE260923-131459F.TS"))
+        val issue = issues.single { it.field == "影片格式" }
+        assertTrue(issue.isBlocking)
+        assertTrue(issue.message.contains("FILE260923-131459F.TS"))
+        assertTrue(ReportCase().validateForTaichungPortal().none { it.field == "影片格式" })
+    }
+
+    @Test
+    fun missingVideosBlockTheReportAndUncutOnesWarn() {
+        val issues = ReportCase().validateForTaichungPortal(
+            uncutVideos = listOf("20260814081925_002902R.mp4"),
+            unavailableVideos = listOf("FILE260923-131459F.TS")
+        )
+        assertTrue(issues.single { it.field == "影片檔案" }.isBlocking)
+        assertFalse(issues.single { it.field == "另一鏡頭" }.isBlocking)
+    }
+
+    @Test
     fun computesSafeBitrateUnderTaichungSizeLimit() {
         val bitrate20s = VideoTrimmerEngine.computeTargetVideoBitrateBps(20_000L, targetMaxSizeMb = 45)
         assertTrue(bitrate20s in 2_500_000..14_000_000)

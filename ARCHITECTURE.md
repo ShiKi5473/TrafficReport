@@ -26,7 +26,7 @@ tw.taichung.trafficreport
 │   ├── dashcam/       # DashcamAnalyzer, Mp4GpsExtractor(NMEA/Novatek/ISO6709), NmeaParser, DashcamFilenameParser, TimestampOcrParser
 │   ├── plate/         # TaiwanPlateParser(校錯/分類), VideoOcrAnalyzer(多ROI+自訂框選放大)
 │   ├── geo/           # TaichungAddressParser(29區/門牌/台74公里/路口), ReverseGeocoderService
-│   ├── media/         # VideoTrimmerEngine(Media3硬體剪輯+位元率控管), EvidencePackager(截圖+MediaStore匯出)
+│   ├── media/         # VideoTrimmerEngine(Media3硬體剪輯+位元率控管), EvidencePackager(匯入暫存+截圖+官網附檔+MediaStore匯出), EvidenceVideoRules(官網格式/前後鏡頭配對/容量分配)
 │   └── portal/        # TaichungPortalConfig, PortalAutofillScript(讀寫官網 Vue 表單狀態), PortalFormMatcher(比對官網下拉選項), PortalAutofiller(帶入流程)
 └── ui/
     ├── theme/         # Material 3 Light/Dark 主題

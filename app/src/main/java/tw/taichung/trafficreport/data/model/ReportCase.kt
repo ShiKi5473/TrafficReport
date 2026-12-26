@@ -159,11 +159,16 @@ data class ReportCase(
     /**
      * Validates all mandatory Taichung Police tvrweb portal constraints,
      * including combined video + snapshot total package bytes (<= 100 MB).
+     * The lists name videos of the case: in a format the portal refuses, not cut to the primary video's range, and
+     * missing or unreadable.
      */
     fun validateForTaichungPortal(
         today: LocalDate = LocalDate.now(TAIPEI_ZONE),
         nowTime: java.time.LocalTime? = null,
-        totalPackageBytesOverride: Long? = null
+        totalPackageBytesOverride: Long? = null,
+        videosToExport: List<String> = emptyList(),
+        uncutVideos: List<String> = emptyList(),
+        unavailableVideos: List<String> = emptyList()
     ): List<ValidationIssue> {
         val issues = mutableListOf<ValidationIssue>()
 
@@ -235,10 +240,27 @@ data class ReportCase(
             issues += ValidationIssue("佐證檔案", "臺中檢舉系統最多僅能上傳 $MAX_PORTAL_FILES 個檔案（目前 $count 個）")
         }
 
+        if (unavailableVideos.isNotEmpty()) {
+            issues += ValidationIssue("影片檔案", "找不到或無法讀取 ${unavailableVideos.joinToString("、")}，請重新加入這支影片")
+        }
+        if (uncutVideos.isNotEmpty()) {
+            issues += ValidationIssue(
+                "另一鏡頭",
+                "${uncutVideos.joinToString("、")} 還沒剪成跟主影片相同的區間，會以完整原檔上傳",
+                isBlocking = false
+            )
+        }
+        if (videosToExport.isNotEmpty()) {
+            issues += ValidationIssue(
+                "影片格式",
+                "官網不接受 ${videosToExport.joinToString("、")} 的格式，請先到「影片與截圖」按「剪輯 MP4」"
+            )
+        }
+
         val effectiveBytes = totalPackageBytesOverride ?: exportedVideoSizeBytes
         if (effectiveBytes > MAX_PORTAL_TOTAL_BYTES) {
             val mb = effectiveBytes / (1024.0 * 1024.0)
-            issues += ValidationIssue("檔案容量", "全部佐證檔案合計 ${"%.1f".format(mb)} MB，超過臺中檢舉系統 100MB 總容量上限，請重新壓縮剪輯或刪減截圖")
+            issues += ValidationIssue("檔案容量", "全部佐證檔案合計 ${"%.1f".format(mb)} MB，超過臺中檢舉系統 100MB 總容量上限，請剪輯或縮短區間，或移除部分影片、截圖")
         }
 
         return issues

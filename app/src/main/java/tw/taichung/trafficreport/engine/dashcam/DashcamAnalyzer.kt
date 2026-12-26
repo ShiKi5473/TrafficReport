@@ -11,6 +11,7 @@ import tw.taichung.trafficreport.data.model.DashcamAnalysisResult
 import tw.taichung.trafficreport.data.model.ExtractedTimestamp
 import tw.taichung.trafficreport.data.model.GpsTrackPoint
 import tw.taichung.trafficreport.engine.geo.ReverseGeocoderService
+import tw.taichung.trafficreport.engine.media.probeDurationMs
 import tw.taichung.trafficreport.engine.plate.VideoOcrAnalyzer
 
 /**
@@ -69,6 +70,9 @@ class DashcamAnalyzer(
         } finally {
             runCatching { retriever.release() }
         }
+
+        // The moment, its time, place and plate all follow from the length, so it has to be known first
+        if (durationMs <= 0L) durationMs = probeDurationMs(context, videoUri) ?: 0L
 
         val effectiveAnchorMs = resolveAnchorMs(durationMs, anchorMs)
         logs += "影片長度 ${durationMs / 1000} 秒 (${width}x${height})"

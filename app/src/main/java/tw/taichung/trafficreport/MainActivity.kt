@@ -13,16 +13,17 @@ import tw.taichung.trafficreport.data.model.VideoMoment
 import tw.taichung.trafficreport.ui.navigation.AppNavHost
 import tw.taichung.trafficreport.ui.theme.TaichungTrafficTheme
 
-/** One or more videos another app shared with us, and the moment it was showing if it told us. */
-data class SharedVideo(
-    val uri: Uri,
-    val extraUris: List<Uri> = emptyList(),
-    val moment: VideoMoment? = null
+/** One or more videos another app shared with us (the first is the primary one), and the moment it was showing. */
+data class SharedVideos(
+    val uris: List<Uri>,
+    val moment: VideoMoment?,
+    /** Shared videos left out because a report only takes [ReportCase.MAX_PORTAL_FILES] files. */
+    val skippedCount: Int = 0
 )
 
 class MainActivity : ComponentActivity() {
 
-    private val pendingSharedVideo = mutableStateOf<SharedVideo?>(null)
+    private val pendingSharedVideos = mutableStateOf<SharedVideos?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,8 +37,8 @@ class MainActivity : ComponentActivity() {
             TaichungTrafficTheme {
                 AppNavHost(
                     app = app,
-                    sharedVideo = pendingSharedVideo.value,
-                    onSharedVideoHandled = { pendingSharedVideo.value = null }
+                    sharedVideos = pendingSharedVideos.value,
+                    onSharedVideosHandled = { pendingSharedVideos.value = null }
                 )
             }
         }
@@ -60,7 +61,7 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (uri != null) {
-                    pendingSharedVideo.value = SharedVideo(uri, emptyList(), readMoment(intent))
+                    pendingSharedVideos.value = SharedVideos(listOf(uri), readMoment(intent))
                     // Clear consumed ACTION_SEND so config changes or restarts never recreate duplicate cases
                     setIntent(Intent(Intent.ACTION_MAIN))
                 }
@@ -72,9 +73,10 @@ class MainActivity : ComponentActivity() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
-                val uris = rawList.orEmpty().filterNotNull().take(ReportCase.MAX_PORTAL_FILES)
+                val allUris = rawList.orEmpty().filterNotNull().distinct()
+                val uris = allUris.take(ReportCase.MAX_PORTAL_FILES)
                 if (uris.isNotEmpty()) {
-                    pendingSharedVideo.value = SharedVideo(uris.first(), uris.drop(1), readMoment(intent))
+                    pendingSharedVideos.value = SharedVideos(uris, readMoment(intent), skippedCount = allUris.size - uris.size)
                     setIntent(Intent(Intent.ACTION_MAIN))
                 }
             }

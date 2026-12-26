@@ -89,7 +89,7 @@ import tw.taichung.trafficreport.data.model.CaseStatus
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.data.model.ViolationCatalog
-import tw.taichung.trafficreport.engine.media.PortalUploadFile
+import tw.taichung.trafficreport.engine.media.PortalUploadPackage
 import tw.taichung.trafficreport.engine.portal.PortalAutofillScript
 import tw.taichung.trafficreport.engine.portal.PortalAutofiller
 import tw.taichung.trafficreport.engine.portal.PortalFillResult
@@ -118,7 +118,7 @@ fun PortalWebViewScreen(
     var showFileAttachDialog by remember { mutableStateOf(false) }
     var singleFileOnly by remember { mutableStateOf(false) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
-    var preparedUploadFiles by remember { mutableStateOf<List<PortalUploadFile>>(emptyList()) }
+    var preparedUpload by remember { mutableStateOf(PortalUploadPackage()) }
     var autoAttachPendingUris by remember { mutableStateOf<Array<Uri>?>(null) }
     var isFilling by remember { mutableStateOf(false) }
     var fillJob by remember { mutableStateOf<Job?>(null) }
@@ -129,7 +129,7 @@ fun PortalWebViewScreen(
         reportCase = loaded
         profile = app.profileStore.getProfileOnce()
         if (loaded != null) {
-            preparedUploadFiles = app.evidencePackager.preparePortalUploadFiles(loaded)
+            preparedUpload = app.evidencePackager.preparePortalUploadFiles(loaded)
         }
     }
 
@@ -252,9 +252,10 @@ fun PortalWebViewScreen(
                                         is PortalFillResult.Failed ->
                                             Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
                                         is PortalFillResult.Filled -> {
-                                            val files = app.evidencePackager.preparePortalUploadFiles(currentCase)
-                                            preparedUploadFiles = files
-                                            val extraNotes = mutableListOf<String>()
+                                            val upload = app.evidencePackager.preparePortalUploadFiles(currentCase)
+                                            preparedUpload = upload
+                                            val files = upload.files
+                                            val extraNotes = upload.leftOutNotes.map { "佐證檔案：$it" }.toMutableList()
                                             var attachedCount = 0
                                             if (files.isNotEmpty()) {
                                                 val totalBytes = files.sumOf { it.sizeBytes }
@@ -412,7 +413,7 @@ fun PortalWebViewScreen(
                                 if (isSingleMode) {
                                     // Single-file input is for ARC ID photo; never attach dashcam evidence videos here
                                     systemSingleFilePicker.launch(arrayOf("image/*"))
-                                } else if (preparedUploadFiles.isNotEmpty()) {
+                                } else if (preparedUpload.files.isNotEmpty() || preparedUpload.leftOutNotes.isNotEmpty()) {
                                     showFileAttachDialog = true
                                 } else {
                                     systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
@@ -478,7 +479,7 @@ fun PortalWebViewScreen(
 
     // One-tap attach prepared case evidence files (primary video + extra videos + snapshots)
     if (showFileAttachDialog) {
-        val preparedFiles = preparedUploadFiles
+        val preparedFiles = preparedUpload.files
         val totalBytes = preparedFiles.sumOf { it.sizeBytes }
         val exceedsCount = preparedFiles.size > TaichungPortalConfig.MAX_FILE_COUNT
         val exceeds100Mb = totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES
@@ -495,6 +496,14 @@ fun PortalWebViewScreen(
                     Text(
                         "已備妥本案素材（共 ${preparedFiles.size} / 5 檔，合計 ${"%.2f".format(totalBytes / (1024.0 * 1024.0))} MB）："
                     )
+                    preparedUpload.leftOutNotes.forEach { note ->
+                        Text(
+                            "⚠ $note",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     if (exceedsCount) {
                         Text(
                             "⚠ 超過臺中 5 個檔案上限，請先返回案件頁移除部分影片或截圖！",
@@ -631,12 +640,13 @@ fun PortalWebViewScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    val updated = reportCase!!.copy(
-                        status = CaseStatus.SUBMITTED,
-                        portalCaseNumber = caseNo.trim(),
-                        portalQueryPassword = queryPwd.trim()
-                    )
                     scope.launch {
+                        // The case may have changed since this screen opened
+                        val updated = (app.repository.getCaseById(caseId) ?: reportCase!!).copy(
+                            status = CaseStatus.SUBMITTED,
+                            portalCaseNumber = caseNo.trim(),
+                            portalQueryPassword = queryPwd.trim()
+                        )
                         app.repository.saveCase(updated)
                         reportCase = updated
                         showMarkSubmittedDialog = false

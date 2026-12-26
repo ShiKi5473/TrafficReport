@@ -12,8 +12,8 @@ android {
         applicationId = "tw.taichung.trafficreport"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.2.2"
+        versionCode = 7
+        versionName = "1.2.3"
 
         buildConfigField("String", "GITHUB_OWNER", "\"ShiKi5473\"")
         buildConfigField("String", "GITHUB_REPO", "\"TrafficReport\"")
@@ -99,7 +99,8 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.7")
 
     // Media3 ExoPlayer + Transformer (Hardware-accelerated video playback & trimming)
-    val media3Version = "1.6.1"
+    // Below 1.8.0 exporting any .TS video fails (its track ids are not numbers)
+    val media3Version = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-transformer:$media3Version")

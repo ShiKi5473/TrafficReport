@@ -10,6 +10,7 @@ import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.VideoMoment
 import tw.taichung.trafficreport.engine.dashcam.DashcamAnalyzer
 import tw.taichung.trafficreport.ui.viewmodel.computeMomentSync
+import tw.taichung.trafficreport.ui.viewmodel.trimRangeAround
 
 class VideoMomentTest {
 
@@ -66,6 +67,20 @@ class VideoMomentTest {
     }
 
     @Test
+    fun trimRangeSurroundsTheAnchorUntilTheUserChoseOne() {
+        assertEquals(34_600L to 54_600L, trimRangeAround(ReportCase(), 44_600L, 59_900L, 10_000L))
+        assertEquals(49_000L to 59_900L, trimRangeAround(ReportCase(), 59_000L, 59_900L, 10_000L))
+        val chosen = ReportCase(trimStartMs = 5_000L, trimEndMs = 9_000L)
+        assertEquals(5_000L to 9_000L, trimRangeAround(chosen, 44_600L, 59_900L, 10_000L))
+        // A whole video by the player's length, which the system puts a little shorter
+        assertEquals(5_000L to 8_900L, trimRangeAround(chosen, 44_600L, 8_900L, 10_000L))
+        // No room for it at all
+        assertEquals(0L to 5_500L, trimRangeAround(chosen, 3_000L, 5_500L, 10_000L))
+        assertEquals(0L to 13_000L, trimRangeAround(ReportCase(), 3_000L, 59_900L, 10_000L))
+        assertEquals(0L to 0L, trimRangeAround(ReportCase(), 44_600L, 0L, 10_000L))
+    }
+
+    @Test
     fun momentSyncShiftsTimeAndClearsStaleRecoraLocationOnly() {
         val recoraCase = ReportCase(
             videoDurationMs = 30_000L,
@@ -114,5 +129,20 @@ class VideoMomentTest {
         assertEquals("臺灣大道三段", manualOutcome.updatedCase.road)
         assertEquals(24.16, manualOutcome.updatedCase.latitude!!, 0.0)
         assertTrue(manualOutcome.bannerMessage.contains("地點未變動"))
+    }
+
+    @Test
+    fun goingBackToTheStartGivesTheStartTimeAgain() {
+        // 09:00:00 plus 29.999 s, kept as 09:00:29
+        val case = ReportCase(
+            videoDurationMs = 59_999L,
+            violationAnchorMs = 29_999L,
+            violationDate = "2026-12-25",
+            violationTimeHHmm = "0900",
+            violationSecond = 29
+        )
+        val updated = computeMomentSync(case, 0L, "00:00.0", 10_000L, wmTs = null, trackPoint = null, geocoded = null).updatedCase
+        assertEquals("0900", updated.violationTimeHHmm)
+        assertEquals(0, updated.violationSecond)
     }
 }

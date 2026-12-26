@@ -41,7 +41,7 @@ class TrafficReportApp : Application() {
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
-        repository = ReportRepository(database.reportCaseDao(), this)
+        repository = ReportRepository(database, this)
         profileStore = ReporterProfileStore(this)
         updatePrefsStore = UpdatePreferencesStore(this)
         updateChecker = GitHubUpdateChecker(
