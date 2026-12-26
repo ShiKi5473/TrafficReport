@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import tw.taichung.trafficreport.TrafficReportApp
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
+import tw.taichung.trafficreport.data.model.VideoMoment
 
 class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
 
@@ -22,7 +23,12 @@ class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
     val profile: StateFlow<ReporterProfile> = app.profileStore.profileFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReporterProfile())
 
-    fun createCaseFromVideo(videoUri: Uri, isTemporaryShare: Boolean = false, onCreated: (Long) -> Unit) {
+    fun createCaseFromVideo(
+        videoUri: Uri,
+        isTemporaryShare: Boolean = false,
+        moment: VideoMoment? = null,
+        onCreated: (Long) -> Unit
+    ) {
         viewModelScope.launch {
             val displayName = withContext(Dispatchers.IO) {
                 app.dashcamAnalyzer.queryDisplayName(videoUri)
@@ -30,7 +36,7 @@ class CaseListViewModel(private val app: TrafficReportApp) : ViewModel() {
             val initialCase = ReportCase(
                 sourceVideoUri = videoUri.toString(),
                 sourceVideoName = displayName
-            )
+            ).withMoment(moment)
             val id = app.repository.saveCase(initialCase)
 
             // ACTION_SEND grants are temporary and expire on process restart; copy to app-private storage

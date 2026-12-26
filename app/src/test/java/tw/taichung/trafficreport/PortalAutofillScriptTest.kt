@@ -1,44 +1,32 @@
 package tw.taichung.trafficreport
 
+import org.json.JSONObject
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import tw.taichung.trafficreport.data.model.ReportCase
-import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.engine.portal.PortalAutofillScript
 
 class PortalAutofillScriptTest {
 
     @Test
-    fun scriptEnforcesOriginGuardReadOnlyGuardAddressPrecedenceAndCaptchaSkip() {
-        val reportCase = ReportCase(
-            platePart1 = "BQA",
-            platePart2 = "8899",
-            violationDate = "2026-12-25",
-            violationTimeHHmm = "1432",
-            violationDescription = "測試\"引號\"與</script>安全跳脫"
-        )
-        val profile = ReporterProfile(
-            fullName = "王小明",
-            nationalId = "A123456789",
-            phone = "0912345678",
-            email = "test@example.com",
-            address = "臺中市西屯區臺灣大道三段99號"
-        )
+    fun everyScriptChecksOriginBeforeTouchingThePage() {
+        listOf(PortalAutofillScript.SNAPSHOT_JS, PortalAutofillScript.applyJs(mapOf("zip" to "407"))).forEach { js ->
+            val guard = js.indexOf("location.hostname !== 'tvrweb.police.taichung.gov.tw'")
+            assertTrue(guard >= 0 && js.contains("location.protocol !== 'https:'"))
+            assertTrue(guard < js.indexOf("document.querySelectorAll"))
+        }
+    }
 
-        val js = PortalAutofillScript.buildAutofillJs(reportCase, profile)
+    @Test
+    fun valuesAreEmbeddedAsAnEscapedStringLiteral() {
+        val nasty = "引號\"、反斜線\\、</script>、\u2028換行\n');alert(1)//"
+        val js = PortalAutofillScript.applyJs(mapOf("lawPublicRemark" to nasty, "lawPublic" to 44))
+        assertFalse(js.contains("</script>"))
+        assertFalse(js.contains('\u2028'))
 
-        // 1. Origin check inside JS
-        assertTrue(js.contains("location.hostname !== 'tvrweb.police.taichung.gov.tw'"))
-        // 2. Vuetify readonly / combobox / v-select protection
-        assertTrue(js.contains("el.readOnly"))
-        assertTrue(js.contains(".v-select"))
-        // 3. CAPTCHA exclusion preserved
-        assertTrue(js.contains("驗證碼|captcha|verify|code"))
-        // 4. Address rule strictly precedes phone rule so "聯絡地址" never gets phone number
-        val addrIdx = js.indexOf("聯絡地址|通訊地址")
-        val phoneIdx = js.indexOf("手機|電話|聯絡電話")
-        assertTrue("Expected address check before phone check", addrIdx in 0 until phoneIdx)
-        // 5. Payload safely JSON-quoted
-        assertTrue(js.contains("JSON.parse("))
+        val literal = js.substringAfter("JSON.parse(").substringBefore(");\n")
+        val decoded = JSONObject(JSONObject("{\"v\":$literal}").getString("v"))
+        assertTrue(decoded.getString("lawPublicRemark") == nasty)
+        assertTrue("number stays a number", decoded.get("lawPublic") == 44)
     }
 }

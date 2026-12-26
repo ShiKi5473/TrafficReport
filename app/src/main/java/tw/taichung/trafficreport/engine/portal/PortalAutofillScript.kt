@@ -1,7 +1,6 @@
 package tw.taichung.trafficreport.engine.portal
 
-import tw.taichung.trafficreport.data.model.ReportCase
-import tw.taichung.trafficreport.data.model.ReporterProfile
+import org.json.JSONObject
 
 object TaichungPortalConfig {
     const val PORTAL_HOST = "tvrweb.police.taichung.gov.tw"
@@ -13,131 +12,74 @@ object TaichungPortalConfig {
 }
 
 /**
- * Generates safe, user-triggered JavaScript for prefilling editable text fields in the
- * Taichung Police Vue/Vuetify reporting portal (https://tvrweb.police.taichung.gov.tw/#/wCase).
+ * JavaScript that reads and writes the state of the Taichung Police report form
+ * (https://tvrweb.police.taichung.gov.tw/#/wCase, Vue 2 + Vuetify 2).
+ *
+ * The form keeps every field in the page component's `vilcase` object and its dropdown options in `drop`,
+ * so values are written there instead of into DOM inputs: dropdowns, the ROC-calendar date picker and the
+ * road list that loads after choosing a district cannot be filled reliably through the inputs.
  *
  * Security & Compliance Guarantee:
- * - Verifies HTTPS + exact portal hostname inside JS before touching any DOM element
- * - Only fills visible, enabled, writable text/textarea fields (skips Vuetify readonly combobox/v-select)
- * - NEVER interacts with CAPTCHA, verification codes, declaration checkboxes, or Submit buttons
- * - Pure-Kotlin RFC-8259 + JS-safe escaping prevents any script injection
+ * - Verifies HTTPS + exact portal hostname inside JS before touching the page
+ * - Only writes the keys it is given, and only if they already exist in `vilcase`
+ * - NEVER touches the human verification, declaration checkboxes, or Submit buttons (none are in `vilcase`)
  */
 object PortalAutofillScript {
 
-    fun buildAutofillJs(reportCase: ReportCase, profile: ReporterProfile): String {
-        val entries = linkedMapOf(
-            "name" to profile.fullName,
-            "idNumber" to profile.nationalId.uppercase(),
-            "phone" to profile.phone,
-            "email" to profile.email,
-            "reporterAddress" to profile.address,
-            "violationDate" to reportCase.violationDate,
-            "violationTime" to reportCase.violationTimeHHmm.filter { it.isDigit() }.take(4),
-            "plate1" to reportCase.platePart1.uppercase(),
-            "plate2" to reportCase.platePart2.uppercase(),
-            "kilometer" to reportCase.kilometer,
-            "lane" to reportCase.lane,
-            "alley" to reportCase.alley,
-            "number" to reportCase.number,
-            "subNumber" to reportCase.subNumber,
-            "crossRoad" to reportCase.crossRoad,
-            "locationNote" to reportCase.locationNote,
-            "description" to reportCase.violationDescription
-        )
+    /** Returns `{state, loading, zip, zips, laws, roads}`; options are `{text, value}`. */
+    val SNAPSHOT_JS: String = script(
+        """
+        var pick = function(list) {
+          return (list || []).map(function(o) { return { text: o.text, value: o.value }; });
+        };
+        var loading = !!vm.ui.loadingsAddRoads;
+        return JSON.stringify({
+          state: 'ok',
+          loading: loading,
+          zip: vm.vilcase.zip,
+          zips: pick(vm.drop.zip),
+          laws: pick(vm.drop.lawPublic),
+          roads: loading ? [] : pick(vm.drop.addRoad)
+        });
+        """
+    )
 
-        val payloadJson = buildJsonObject(entries)
-        val escapedJsonLiteral = quoteJsonString(payloadJson)
+    /** Writes [values] (keys of the portal's `vilcase`) into the form. Returns `{state}`. */
+    fun applyJs(values: Map<String, Any>): String = script(
+        """
+        var data = JSON.parse(${quoteJsonString(JSONObject(values).toString())});
+        Object.keys(data).forEach(function(key) {
+          if (Object.prototype.hasOwnProperty.call(vm.vilcase, key)) vm.vilcase[key] = data[key];
+        });
+        return JSON.stringify({ state: 'ok' });
+        """
+    )
 
-        return """
-            (function() {
-              try {
-                if (location.protocol !== 'https:' || location.hostname !== 'tvrweb.police.taichung.gov.tw') {
-                  return JSON.stringify({ ok: false, error: 'untrusted_origin' });
-                }
-                var data = JSON.parse($escapedJsonLiteral);
-                var filled = [];
-
-                function setNativeValue(el, value) {
-                  if (!el || !value) return false;
-                  var tag = (el.tagName || '').toUpperCase();
-                  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
-                  if (el.disabled || el.readOnly || el.offsetParent === null) return false;
-                  if (el.getAttribute('role') === 'combobox' || el.closest('.v-select')) return false;
-                  var type = (el.type || '').toLowerCase();
-                  if (type === 'hidden' || type === 'file' || type === 'checkbox' || type === 'radio' || type === 'submit') return false;
-                  var proto = tag === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-                  var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-                  if (setter && setter.set) {
-                    setter.set.call(el, value);
-                  } else {
-                    el.value = value;
-                  }
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-                  el.dispatchEvent(new Event('change', { bubbles: true }));
-                  el.dispatchEvent(new Event('blur', { bubbles: true }));
-                  return true;
-                }
-
-                function labelForInput(el) {
-                  var texts = [];
-                  if (el.getAttribute('aria-label')) texts.push(el.getAttribute('aria-label'));
-                  if (el.placeholder) texts.push(el.placeholder);
-                  if (el.name) texts.push(el.name);
-                  if (el.id) {
-                    var lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-                    if (lbl) texts.push(lbl.innerText || lbl.textContent || '');
-                  }
-                  var slot = el.closest('.v-input, .form-group, .v-text-field');
-                  if (slot) {
-                    var slotLbl = slot.querySelector('label');
-                    if (slotLbl) texts.push(slotLbl.innerText || slotLbl.textContent || '');
-                  }
-                  return texts.join(' ').replace(/\s+/g, ' ').trim();
-                }
-
-                var fields = Array.prototype.slice.call(document.querySelectorAll('input, textarea'));
-                fields.forEach(function(el) {
-                  var lbl = labelForInput(el);
-                  if (!lbl) return;
-                  // Never touch verification / captcha inputs
-                  if (/驗證碼|captcha|verify|code/i.test(lbl)) return;
-
-                  var val = null;
-                  if (/姓名/.test(lbl) && !/違規/.test(lbl)) val = data.name;
-                  else if (/身分證|統一編號|證號/.test(lbl) && !/違規人/.test(lbl)) val = data.idNumber;
-                  else if (/聯絡地址|通訊地址/.test(lbl)) val = data.reporterAddress;
-                  else if (/手機|電話|聯絡電話/.test(lbl)) val = data.phone;
-                  else if (/信箱|mail/i.test(lbl)) val = data.email;
-                  else if (/違規日期/.test(lbl)) val = data.violationDate;
-                  else if (/違規時間/.test(lbl)) val = data.violationTime;
-                  else if (/車牌\s*1|車號.*前/.test(lbl)) val = data.plate1;
-                  else if (/車牌\s*2|車號.*後/.test(lbl)) val = data.plate2;
-                  else if (/公里/.test(lbl)) val = data.kilometer;
-                  else if (/違規地點-巷|^巷$/.test(lbl)) val = data.lane;
-                  else if (/違規地點-弄|^弄$/.test(lbl)) val = data.alley;
-                  else if (/違規地點-號|^號$/.test(lbl)) val = data.number;
-                  else if (/違規地點-之|^之$/.test(lbl)) val = data.subNumber;
-                  else if (/地點備註/.test(lbl)) val = data.locationNote || (data.crossRoad ? ('與' + data.crossRoad + '路口') : '');
-                  else if (/違規事實說明/.test(lbl)) val = data.description;
-
-                  if (val && setNativeValue(el, val)) {
-                    filled.push(lbl.slice(0, 18));
-                  }
-                });
-
-                return JSON.stringify({ ok: true, count: filled.length, fields: filled });
-              } catch (e) {
-                return JSON.stringify({ ok: false, error: String(e) });
+    /** Runs [body] with `vm` bound to the report form component. `state` is ok / untrusted / no_form / error. */
+    private fun script(body: String): String = """
+        (function() {
+          try {
+            if (location.protocol !== 'https:' || location.hostname !== '${TaichungPortalConfig.PORTAL_HOST}') {
+              return JSON.stringify({ state: 'untrusted' });
+            }
+            var vm = null;
+            var inputs = document.querySelectorAll('input[aria-label]');
+            for (var i = 0; i < inputs.length && !vm; i++) {
+              var node = inputs[i];
+              while (node && !node.__vue__) node = node.parentElement;
+              var candidate = node && node.__vue__;
+              while (candidate && !(candidate.vilcase && candidate.drop && candidate.ui)) {
+                candidate = candidate.${'$'}parent;
               }
-            })();
-        """.trimIndent()
-    }
-
-    internal fun buildJsonObject(map: Map<String, String>): String {
-        return map.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
-            "${quoteJsonString(k)}:${quoteJsonString(v)}"
-        }
-    }
+              vm = candidate || null;
+            }
+            if (!vm) return JSON.stringify({ state: 'no_form' });
+            $body
+          } catch (e) {
+            return JSON.stringify({ state: 'error', error: String(e) });
+          }
+        })();
+    """
 
     internal fun quoteJsonString(value: String): String {
         val sb = StringBuilder(value.length + 2)

@@ -39,6 +39,8 @@ class DashcamAnalyzer(
         videoUri: Uri,
         displayName: String,
         anchorMs: Long? = null,
+        /** Where [anchorMs] is, when the app that shared the video already told us. */
+        knownCoordinate: GpsTrackPoint? = null,
         onStageUpdate: (String) -> Unit = {}
     ): DashcamAnalysisResult = withContext(Dispatchers.IO) {
         val logs = mutableListOf<String>()
@@ -67,7 +69,7 @@ class DashcamAnalyzer(
             runCatching { retriever.release() }
         }
 
-        val effectiveAnchorMs = (anchorMs ?: (durationMs / 2L)).coerceIn(0L, durationMs.coerceAtLeast(0L))
+        val effectiveAnchorMs = resolveAnchorMs(durationMs, anchorMs)
         logs += "影片長度 ${durationMs / 1000} 秒 (${width}x${height})"
 
         // 1. Parse filename & MP4 metadata timestamps
@@ -117,7 +119,7 @@ class DashcamAnalyzer(
             isoPoint != null -> listOf(isoPoint)
             else -> emptyList()
         }
-        val primaryCoord = Mp4GpsExtractor.findClosestPoint(combinedTrack, effectiveAnchorMs)
+        val primaryCoord = knownCoordinate ?: Mp4GpsExtractor.findClosestPoint(combinedTrack, effectiveAnchorMs)
 
         // 5. Fuse best timestamp (prefer exact anchor Watermark OCR > GPS RMC UTC > Filename > MP4 Metadata)
         val gpsRmcTs = primaryCoord?.utcTime?.let {
@@ -158,7 +160,8 @@ class DashcamAnalyzer(
     }
 
     private fun buildSampleTimestamps(durationMs: Long, anchorMs: Long): List<Long> {
-        if (durationMs <= 1000L) return listOf(0L)
+        if (durationMs <= 0L) return listOf(anchorMs.coerceAtLeast(0L))
+        if (durationMs <= 1000L) return listOf(anchorMs.coerceIn(0L, durationMs))
         val candidates = listOf(
             (anchorMs - 2000L).coerceAtLeast(0L),
             (anchorMs - 800L).coerceAtLeast(0L),
@@ -167,5 +170,13 @@ class DashcamAnalyzer(
             (anchorMs + 2000L).coerceAtMost(durationMs - 200L)
         )
         return candidates.distinct()
+    }
+
+    internal companion object {
+        /** Keeps a handed-over anchor when metadata duration cannot be read (durationMs == 0). */
+        fun resolveAnchorMs(durationMs: Long, requestedAnchorMs: Long?): Long {
+            val raw = requestedAnchorMs ?: (durationMs / 2L)
+            return if (durationMs > 0L) raw.coerceIn(0L, durationMs) else raw.coerceAtLeast(0L)
+        }
     }
 }

@@ -115,13 +115,30 @@ data class ReportCase(
      */
     fun remainingReportDays(today: LocalDate = LocalDate.now(TAIPEI_ZONE)): Long? {
         val parsedDate = parseViolationLocalDate() ?: return null
-        val deadline = parsedDate.plusDays(7)
-        return ChronoUnit.DAYS.between(today, deadline)
+        val deadline = runCatching { parsedDate.plusDays(7) }.getOrNull() ?: return null
+        return runCatching { ChronoUnit.DAYS.between(today, deadline) }.getOrNull()
     }
 
     fun isExpired(today: LocalDate = LocalDate.now(TAIPEI_ZONE)): Boolean {
         val rem = remainingReportDays(today) ?: return false
         return rem < 0
+    }
+
+    /** Starts the case from the moment the video was handed over at; the later analysis keeps these values. */
+    fun withMoment(moment: VideoMoment?): ReportCase {
+        if (moment == null) return this
+        val at = moment.recordedAt
+        return copy(
+            // 0 means "not chosen yet" and would become the middle of the video
+            violationAnchorMs = moment.positionMs?.coerceAtLeast(1L) ?: violationAnchorMs,
+            violationDate = at?.format(DATE_FMT) ?: violationDate,
+            violationTimeHHmm = at?.format(HHMM_FMT) ?: violationTimeHHmm,
+            violationSecond = at?.second ?: violationSecond,
+            timestampSource = if (at != null) "Recora 播放位置" else timestampSource,
+            latitude = moment.latitude ?: latitude,
+            longitude = moment.longitude ?: longitude,
+            gpsSource = if (moment.latitude != null) "Recora 播放位置" else gpsSource
+        )
     }
 
     fun parseViolationLocalDate(): LocalDate? {
@@ -236,6 +253,7 @@ data class ReportCase(
     companion object {
         val TAIPEI_ZONE: ZoneId = ZoneId.of("Asia/Taipei")
         val DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+        private val HHMM_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HHmm")
         const val MAX_PORTAL_FILES = 5
         const val MAX_PORTAL_TOTAL_BYTES = 100L * 1024L * 1024L
 

@@ -10,7 +10,7 @@
 | 本機資料庫 | Room 2.7.1 + KSP | 強型別離線案件草稿與送件歷史管理 |
 | 個資加密 | Android Keystore (AES-256-GCM) + DataStore | 硬體級金鑰保護實名制檢舉人個資，無已棄用加密庫依賴 |
 | 地理反查 | Android `Geocoder` + OSM Nominatim 備援 | 離線優先使用 Google 地址庫，失敗時自動降級至 Nominatim 並遵守 1 req/s 頻率限制 |
-| 官網填表整合 | Android `WebView` + Safe DOM Autofill JS + `FileProvider` | 直接在官方 `tvrweb.police.taichung.gov.tw/#/wCase` 協助帶入欄位與快速選檔，同時將驗證碼與最終送出保留給使用者 |
+| 官網填表整合 | Android `WebView` + 表單狀態帶入 JS + `FileProvider` | 直接在官方 `tvrweb.police.taichung.gov.tw/#/wCase` 協助帶入欄位與快速選檔，同時將驗證碼與最終送出保留給使用者 |
 
 ---
 
@@ -27,7 +27,7 @@ tw.taichung.trafficreport
 │   ├── plate/         # TaiwanPlateParser(校錯/分類), VideoOcrAnalyzer(多ROI+自訂框選放大)
 │   ├── geo/           # TaichungAddressParser(29區/門牌/台74公里/路口), ReverseGeocoderService
 │   ├── media/         # VideoTrimmerEngine(Media3硬體剪輯+位元率控管), EvidencePackager(截圖+MediaStore匯出)
-│   └── portal/        # TaichungPortalConfig, PortalAutofillScript(Vue反應式欄位安全帶入)
+│   └── portal/        # TaichungPortalConfig, PortalAutofillScript(讀寫官網 Vue 表單狀態), PortalFormMatcher(比對官網下拉選項), PortalAutofiller(帶入流程)
 └── ui/
     ├── theme/         # Material 3 Light/Dark 主題
     ├── navigation/    # Compose Navigation + 支援相簿 ACTION_SEND 分享影片直達編輯器
@@ -58,7 +58,7 @@ tw.taichung.trafficreport
 
 ## 4. 安全性與合規設計
 
-1. **禁止繞過驗證機制**：`PortalAutofillScript` 明確排除所有包含 `驗證碼 / captcha / verify / code` 的欄位，且絕不自動勾選法律聲明核取方塊或觸發送出按鈕。
+1. **禁止繞過驗證機制**：`PortalAutofillScript` 只寫入官網表單的 `vilcase` 資料欄位（不含真人驗證與聲明勾選狀態），絕不自動勾選法律聲明核取方塊或觸發送出按鈕。
 2. **防止腳本注入**：所有寫入 WebView JS 的使用者欄位均透過 `JSONObject` 與 `JSONObject.quote(...)` 嚴格跳脫。
 3. **WebView 隔離**：禁止 `allowFileAccess` 與混合內容（`MIXED_CONTENT_NEVER_ALLOW`），僅允許 `police.taichung.gov.tw` / `taichung.gov.tw` 網域於內建視窗瀏覽，其餘外部連結導向外開瀏覽器。
 4. **記憶體安全**：MP4 二進位 GPS 掃描採 256KB 串流視窗加 512B 重疊緩衝（上限掃描 180MB），不將大型 4K 行車記錄器檔案整檔讀入記憶體。

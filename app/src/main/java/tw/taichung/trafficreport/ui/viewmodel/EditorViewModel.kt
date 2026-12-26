@@ -20,10 +20,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tw.taichung.trafficreport.TrafficReportApp
 import tw.taichung.trafficreport.data.model.CaseStatus
+import tw.taichung.trafficreport.data.model.ExtractedTimestamp
 import tw.taichung.trafficreport.data.model.GpsTrackPoint
 import tw.taichung.trafficreport.data.model.PlateCandidate
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
+import tw.taichung.trafficreport.data.model.StructuredTaichungAddress
+import tw.taichung.trafficreport.engine.dashcam.DashcamAnalyzer
 import tw.taichung.trafficreport.engine.dashcam.Mp4GpsExtractor
 import tw.taichung.trafficreport.engine.dashcam.NmeaParser
 import tw.taichung.trafficreport.engine.geo.TaichungAddressParser
@@ -31,6 +34,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 data class EditorUiState(
     val reportCase: ReportCase = ReportCase(),
@@ -184,6 +188,13 @@ class EditorViewModel(
         val current = _uiState.value.reportCase
         if (current.sourceVideoUri.isBlank()) return
         val videoUri = Uri.parse(current.sourceVideoUri)
+        // First analysis of a video handed over with a position: its coordinate belongs to that position
+        val handedOver = current.videoDurationMs == 0L && current.violationAnchorMs > 0L && anchorOverrideMs == null
+        val knownCoordinate = if (handedOver && current.latitude != null && current.longitude != null) {
+            GpsTrackPoint(current.violationAnchorMs, current.latitude, current.longitude, source = current.gpsSource)
+        } else {
+            null
+        }
 
         analysisJob?.cancel()
         analysisJob = viewModelScope.launch {
@@ -198,6 +209,7 @@ class EditorViewModel(
                     videoUri = videoUri,
                     displayName = current.sourceVideoName,
                     anchorMs = anchorOverrideMs ?: current.violationAnchorMs.takeIf { it > 0L },
+                    knownCoordinate = knownCoordinate,
                     onStageUpdate = { stage ->
                         _uiState.update { it.copy(analyzeStage = stage) }
                     }
@@ -210,24 +222,30 @@ class EditorViewModel(
                 val addr = result.address
 
                 updateCase { old ->
-                    val anchor = (anchorOverrideMs ?: old.violationAnchorMs.takeIf { it > 0L } ?: (duration / 2L))
-                        .coerceIn(0L, duration.coerceAtLeast(0L))
+                    val anchor = DashcamAnalyzer.resolveAnchorMs(
+                        duration,
+                        anchorOverrideMs ?: old.violationAnchorMs.takeIf { it > 0L }
+                    )
 
-                    val maxEnd = duration.coerceAtLeast(1000L)
-                    val (nextStart, nextEnd) = if (old.trimEndMs > old.trimStartMs && old.trimEndMs <= maxEnd) {
-                        old.trimStartMs.coerceIn(0L, (maxEnd - 1000L).coerceAtLeast(0L)) to
-                            old.trimEndMs.coerceIn(1000L, maxEnd)
+                    val (nextStart, nextEnd) = if (duration <= 0L) {
+                        old.trimStartMs to old.trimEndMs
                     } else {
-                        val s = (anchor - padMs).coerceAtLeast(0L)
-                        val e = (anchor + padMs).coerceAtMost(maxEnd).coerceAtLeast((s + 1000L).coerceAtMost(maxEnd))
-                        s to e
+                        val maxEnd = duration.coerceAtLeast(1000L)
+                        if (old.trimEndMs > old.trimStartMs && old.trimEndMs <= maxEnd) {
+                            old.trimStartMs.coerceIn(0L, (maxEnd - 1000L).coerceAtLeast(0L)) to
+                                old.trimEndMs.coerceIn(1000L, maxEnd)
+                        } else {
+                            val s = (anchor - padMs).coerceAtLeast(0L)
+                            val e = (anchor + padMs).coerceAtMost(maxEnd).coerceAtLeast((s + 1000L).coerceAtMost(maxEnd))
+                            s to e
+                        }
                     }
 
                     val ts = result.extractedTimestamp?.dateTime
                     val nextDate = if (old.violationDate.isBlank() && ts != null) ts.format(dateFmt) else old.violationDate
                     val nextTime = if (old.violationTimeHHmm.isBlank() && ts != null) ts.format(hhmmFmt) else old.violationTimeHHmm
                     val nextSec = if (old.violationTimeHHmm.isBlank() && ts != null) ts.second else old.violationSecond
-                    val nextTsSource = result.extractedTimestamp?.source ?: old.timestampSource
+                    val nextTsSource = if (old.violationTimeHHmm.isBlank() && ts != null) result.extractedTimestamp.source else old.timestampSource
 
                     val nextP1 = if (old.platePart1.isBlank() && topPlate != null) topPlate.part1 else old.platePart1
                     val nextP2 = if (old.platePart2.isBlank() && topPlate != null) topPlate.part2 else old.platePart2
@@ -316,39 +334,27 @@ class EditorViewModel(
                 null
             }
 
+            val positionLabel = formatMs(positionMs)
+            var outcomeBanner = "已鎖定違規時刻（$positionLabel）"
             updateCase { old ->
-                val dur = old.videoDurationMs.coerceAtLeast(1000L)
-                val newStart = (positionMs - padMs).coerceAtLeast(0L)
-                val newEnd = (positionMs + padMs).coerceAtMost(dur).coerceAtLeast((newStart + 1000L).coerceAtMost(dur))
-                val dt: LocalDateTime? = wmTs?.dateTime ?: trackPoint?.utcTime
-                old.copy(
-                    violationAnchorMs = positionMs,
-                    trimStartMs = newStart,
-                    trimEndMs = newEnd,
-                    violationDate = dt?.format(dateFmt) ?: old.violationDate,
-                    violationTimeHHmm = dt?.format(hhmmFmt) ?: old.violationTimeHHmm,
-                    violationSecond = dt?.second ?: old.violationSecond,
-                    timestampSource = wmTs?.source ?: trackPoint?.let { "GPS 軌跡同步時間" } ?: old.timestampSource,
-                    latitude = trackPoint?.latitude ?: old.latitude,
-                    longitude = trackPoint?.longitude ?: old.longitude,
-                    gpsSource = trackPoint?.source ?: old.gpsSource,
-                    district = geocoded?.district?.ifBlank { old.district } ?: old.district,
-                    road = geocoded?.road?.ifBlank { old.road } ?: old.road,
-                    lane = geocoded?.lane ?: old.lane,
-                    alley = geocoded?.alley ?: old.alley,
-                    number = geocoded?.number ?: old.number,
-                    subNumber = geocoded?.subNumber ?: old.subNumber,
-                    kilometer = geocoded?.kilometer ?: old.kilometer,
-                    crossRoad = geocoded?.crossRoad ?: old.crossRoad,
-                    locationNote = geocoded?.locationNote ?: old.locationNote
+                val outcome = computeMomentSync(
+                    old = old,
+                    positionMs = positionMs,
+                    positionLabel = positionLabel,
+                    padMs = padMs,
+                    wmTs = wmTs,
+                    trackPoint = trackPoint,
+                    geocoded = geocoded
                 )
+                outcomeBanner = outcome.bannerMessage
+                outcome.updatedCase
             }
 
             _uiState.update {
                 it.copy(
                     isGeocoding = false,
                     isInTaichungWarning = geocoded != null && !geocoded.isInTaichung,
-                    bannerMessage = "已鎖定違規時刻（${formatMs(positionMs)}），並更新時間、剪輯區間與地點！"
+                    bannerMessage = outcomeBanner
                 )
             }
         }
@@ -662,4 +668,159 @@ class EditorViewModel(
             return EditorViewModel(app, caseId) as T
         }
     }
+}
+
+internal data class MomentSyncOutcome(
+    val updatedCase: ReportCase,
+    val bannerMessage: String
+)
+
+private val SYNC_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+private val SYNC_HHMM_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HHmm")
+private const val RECORA_SOURCE_LABEL = "Recora 播放位置"
+private const val SHIFTED_SUFFIX = "（依秒數差推算）"
+
+internal fun computeMomentSync(
+    old: ReportCase,
+    positionMs: Long,
+    positionLabel: String,
+    padMs: Long,
+    wmTs: ExtractedTimestamp?,
+    trackPoint: GpsTrackPoint?,
+    geocoded: StructuredTaichungAddress?
+): MomentSyncOutcome {
+    val (newStart, newEnd) = if (old.videoDurationMs > 0L) {
+        val dur = old.videoDurationMs.coerceAtLeast(1000L)
+        val s = (positionMs - padMs).coerceAtLeast(0L)
+        val e = (positionMs + padMs).coerceAtMost(dur).coerceAtLeast((s + 1000L).coerceAtMost(dur))
+        s to e
+    } else {
+        old.trimStartMs to old.trimEndMs
+    }
+
+    val moved = positionMs != old.violationAnchorMs
+    val directDt: LocalDateTime? = wmTs?.dateTime ?: trackPoint?.utcTime
+    val timeStatus: String
+    val nextDate: String
+    val nextTime: String
+    val nextSec: Int
+    val nextTsSource: String
+    if (directDt != null) {
+        nextDate = directDt.format(SYNC_DATE_FMT)
+        nextTime = directDt.format(SYNC_HHMM_FMT)
+        nextSec = directDt.second
+        nextTsSource = wmTs?.source ?: "GPS 軌跡同步時間"
+        timeStatus = "時間已更新"
+    } else if (moved) {
+        val shifted = parseCaseDateTime(old)?.let { prev ->
+            runCatching { prev.plus(positionMs - old.violationAnchorMs, ChronoUnit.MILLIS) }.getOrNull()
+        }
+        if (shifted != null) {
+            nextDate = shifted.format(SYNC_DATE_FMT)
+            nextTime = shifted.format(SYNC_HHMM_FMT)
+            nextSec = shifted.second
+            nextTsSource = if (old.timestampSource.isBlank()) {
+                SHIFTED_SUFFIX.trim('（', '）')
+            } else if (old.timestampSource.endsWith(SHIFTED_SUFFIX)) {
+                old.timestampSource
+            } else {
+                "${old.timestampSource}$SHIFTED_SUFFIX"
+            }
+            timeStatus = "時間已依秒數差推算"
+        } else {
+            nextDate = old.violationDate
+            nextTime = old.violationTimeHHmm
+            nextSec = old.violationSecond
+            nextTsSource = old.timestampSource
+            timeStatus = "時間未變動"
+        }
+    } else {
+        nextDate = old.violationDate
+        nextTime = old.violationTimeHHmm
+        nextSec = old.violationSecond
+        nextTsSource = old.timestampSource
+        timeStatus = "時間未變動"
+    }
+
+    val clearStaleRecoraLocation = trackPoint == null && moved && old.gpsSource == RECORA_SOURCE_LABEL
+    val locStatus: String
+    val updated = when {
+        trackPoint != null -> {
+            locStatus = "地點已更新"
+            old.copy(
+                violationAnchorMs = positionMs,
+                trimStartMs = newStart,
+                trimEndMs = newEnd,
+                violationDate = nextDate,
+                violationTimeHHmm = nextTime,
+                violationSecond = nextSec,
+                timestampSource = nextTsSource,
+                latitude = trackPoint.latitude,
+                longitude = trackPoint.longitude,
+                gpsSource = trackPoint.source,
+                district = geocoded?.district?.ifBlank { old.district } ?: old.district,
+                road = geocoded?.road?.ifBlank { old.road } ?: old.road,
+                lane = geocoded?.lane ?: old.lane,
+                alley = geocoded?.alley ?: old.alley,
+                number = geocoded?.number ?: old.number,
+                subNumber = geocoded?.subNumber ?: old.subNumber,
+                kilometer = geocoded?.kilometer ?: old.kilometer,
+                crossRoad = geocoded?.crossRoad ?: old.crossRoad,
+                locationNote = geocoded?.locationNote ?: old.locationNote
+            )
+        }
+        clearStaleRecoraLocation -> {
+            locStatus = "新時刻無 GPS，已清除原 Recora 座標與地址"
+            old.copy(
+                violationAnchorMs = positionMs,
+                trimStartMs = newStart,
+                trimEndMs = newEnd,
+                violationDate = nextDate,
+                violationTimeHHmm = nextTime,
+                violationSecond = nextSec,
+                timestampSource = nextTsSource,
+                latitude = null,
+                longitude = null,
+                gpsSource = "",
+                district = "",
+                road = "",
+                lane = "",
+                alley = "",
+                number = "",
+                subNumber = "",
+                kilometer = "",
+                crossRoad = "",
+                locationNote = ""
+            )
+        }
+        else -> {
+            locStatus = "地點未變動"
+            old.copy(
+                violationAnchorMs = positionMs,
+                trimStartMs = newStart,
+                trimEndMs = newEnd,
+                violationDate = nextDate,
+                violationTimeHHmm = nextTime,
+                violationSecond = nextSec,
+                timestampSource = nextTsSource
+            )
+        }
+    }
+
+    val trimStatus = if (old.videoDurationMs > 0L) "剪輯區間已更新" else "未取得片長，保留原剪輯區間"
+    return MomentSyncOutcome(
+        updatedCase = updated,
+        bannerMessage = "已鎖定違規時刻（$positionLabel）：$timeStatus、$trimStatus、$locStatus"
+    )
+}
+
+private fun parseCaseDateTime(reportCase: ReportCase): LocalDateTime? {
+    val date = reportCase.parseViolationLocalDate() ?: return null
+    val digits = reportCase.violationTimeHHmm.filter { it in '0'..'9' }
+    if (digits.length != 4) return null
+    val hh = digits.take(2).toIntOrNull() ?: return null
+    val mm = digits.drop(2).take(2).toIntOrNull() ?: return null
+    return runCatching {
+        LocalDateTime.of(date.year, date.monthValue, date.dayOfMonth, hh, mm, reportCase.violationSecond.coerceIn(0, 59))
+    }.getOrNull()
 }

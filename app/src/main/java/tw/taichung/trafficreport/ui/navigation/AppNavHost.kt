@@ -1,6 +1,5 @@
 package tw.taichung.trafficreport.ui.navigation
 
-import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -11,6 +10,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import tw.taichung.trafficreport.SharedVideo
 import tw.taichung.trafficreport.TrafficReportApp
 import tw.taichung.trafficreport.ui.components.UpdateDialog
 import tw.taichung.trafficreport.ui.screens.CaseEditorScreen
@@ -25,7 +25,7 @@ import tw.taichung.trafficreport.ui.viewmodel.UpdateViewModel
 @Composable
 fun AppNavHost(
     app: TrafficReportApp,
-    sharedVideoUri: Uri? = null,
+    sharedVideo: SharedVideo? = null,
     onSharedVideoHandled: () -> Unit = {}
 ) {
     val navController = rememberNavController()
@@ -39,9 +39,9 @@ fun AppNavHost(
     }
 
     // Copy temporary ACTION_SEND video into app-private storage and jump straight into editor
-    LaunchedEffect(sharedVideoUri) {
-        if (sharedVideoUri != null) {
-            listViewModel.createCaseFromVideo(sharedVideoUri, isTemporaryShare = true) { newId ->
+    LaunchedEffect(sharedVideo) {
+        if (sharedVideo != null) {
+            listViewModel.createCaseFromVideo(sharedVideo.uri, isTemporaryShare = true, moment = sharedVideo.moment) { newId ->
                 onSharedVideoHandled()
                 navController.navigate("editor/$newId")
             }

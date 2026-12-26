@@ -78,16 +78,21 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import tw.taichung.trafficreport.TrafficReportApp
 import tw.taichung.trafficreport.data.model.CaseStatus
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.data.model.ViolationCatalog
-import tw.taichung.trafficreport.engine.portal.PortalAutofillScript
+import tw.taichung.trafficreport.engine.portal.PortalAutofiller
+import tw.taichung.trafficreport.engine.portal.PortalFillResult
 import tw.taichung.trafficreport.engine.portal.TaichungPortalConfig
 import java.io.File
+import kotlin.coroutines.resume
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -110,6 +115,9 @@ fun PortalWebViewScreen(
     var showFileAttachDialog by remember { mutableStateOf(false) }
     var singleFileOnly by remember { mutableStateOf(false) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var isFilling by remember { mutableStateOf(false) }
+    var fillJob by remember { mutableStateOf<Job?>(null) }
+    var fillResult by remember { mutableStateOf<PortalFillResult.Filled?>(null) }
 
     LaunchedEffect(caseId) {
         reportCase = app.repository.getCaseById(caseId)
@@ -184,7 +192,12 @@ fun PortalWebViewScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { webViewRef?.reload() }) {
+                    IconButton(onClick = {
+                        fillJob?.cancel()
+                        fillJob = null
+                        isFilling = false
+                        webViewRef?.reload()
+                    }) {
                         Icon(Icons.Default.Refresh, contentDescription = "重新整理")
                     }
                     IconButton(onClick = {
@@ -222,26 +235,31 @@ fun PortalWebViewScreen(
                                 return@Button
                             }
 
-                            val js = PortalAutofillScript.buildAutofillJs(currentCase, profile)
-                            wv.evaluateJavascript(js) { rawResult ->
-                                val msg = runCatching {
-                                    val unquoted = JSONObject("{\"v\":$rawResult}").getString("v")
-                                    val obj = JSONObject(unquoted)
-                                    val count = obj.optInt("count", 0)
-                                    if (count > 0) {
-                                        "已自動帶入 $count 個欄位！請確認下拉選單、勾選聲明與輸入驗證碼。"
-                                    } else {
-                                        "此頁面尚無可帶入欄位（請先進入「交通違規檢舉」填表頁再點一次）"
+                            fillJob?.cancel()
+                            fillJob = scope.launch {
+                                isFilling = true
+                                try {
+                                    when (val result = PortalAutofiller(wv::evaluateJson).fill(currentCase, profile)) {
+                                        is PortalFillResult.Failed ->
+                                            Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                                        is PortalFillResult.Filled -> if (result.notes.isEmpty() && result.lawChoices.isEmpty()) {
+                                            Toast.makeText(context, "已帶入 ${result.count} 個欄位，請核對後加入檔案", Toast.LENGTH_LONG).show()
+                                        } else {
+                                            fillResult = result
+                                        }
                                     }
-                                }.getOrElse { "已送出帶入指令，請確認頁面欄位" }
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                } finally {
+                                    isFilling = false
+                                    fillJob = null
+                                }
                             }
                         },
+                        enabled = !isFilling && reportCase != null,
                         modifier = Modifier.weight(1.3f)
                     ) {
                         Icon(Icons.Default.AutoFixHigh, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
-                        Text("一鍵帶入欄位")
+                        Text(if (isFilling) "帶入中…" else "一鍵帶入欄位")
                     }
 
                     FilledTonalButton(
@@ -348,6 +366,44 @@ fun PortalWebViewScreen(
                 )
             }
         }
+    }
+
+    fillResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = { fillResult = null },
+            title = { Text("已帶入 ${result.count} 個欄位") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (result.lawChoices.isNotEmpty()) {
+                        Text("「違規事實」有多個可能的條款，請選擇符合的一項：", fontWeight = FontWeight.Bold)
+                        result.lawChoices.forEach { option ->
+                            OutlinedButton(
+                                onClick = {
+                                    val wv = webViewRef ?: return@OutlinedButton
+                                    scope.launch {
+                                        if (PortalAutofiller(wv::evaluateJson).selectLaw(option)) {
+                                            fillResult = result.copy(lawChoices = emptyList()).takeIf { it.notes.isNotEmpty() }
+                                            Toast.makeText(context, "已選擇：${option.text}", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "無法選擇，請直接在官網頁面選取", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(option.text) }
+                        }
+                    }
+                    if (result.notes.isNotEmpty()) {
+                        Text("以下項目請自行確認：", fontWeight = FontWeight.Bold)
+                        result.notes.forEach { Text("• $it", style = MaterialTheme.typography.bodyMedium) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { fillResult = null }) { Text("知道了") } }
+        )
     }
 
     // One-tap attach prepared case evidence files to the portal <input type="file">
@@ -545,6 +601,16 @@ fun PortalWebViewScreen(
                 }
             }
         )
+    }
+}
+
+/** Runs a script that returns a JSON string; null if it timed out or returned anything else. */
+private suspend fun WebView.evaluateJson(js: String): JSONObject? = withTimeoutOrNull(5_000L) {
+    suspendCancellableCoroutine { cont ->
+        evaluateJavascript(js) { raw ->
+            val json = runCatching { JSONObject(JSONObject("{\"v\":$raw}").getString("v")) }.getOrNull()
+            if (cont.isActive) cont.resume(json)
+        }
     }
 }
 

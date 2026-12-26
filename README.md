@@ -20,7 +20,7 @@
    - 內建《道路交通管理處罰條例》第7條之1 現行開放檢舉分類（未打方向燈、闖紅燈、不禮讓行人、跨越雙黃/雙白線、逆向、台74線違規行駛路肩、嚴重違停等）及「8 大微罪不開放檢舉（請撥 110）」防呆提醒。
    - 自動生成 200 字內警方好審核的「違規事實說明」。
    - 內建瀏覽器開啟官方 **[臺中市政府警察局交通違規檢舉專區 (`https://tvrweb.police.taichung.gov.tw/#/wCase`)](https://tvrweb.police.taichung.gov.tw/#/wCase)**：
-     - **一鍵帶入欄位**：將已解析的車牌、日期時間、地點、說明與本機加密儲存的檢舉人資料帶入網頁欄位。
+     - **一鍵帶入欄位**：將已解析的車牌、日期時間、地點、說明與本機加密儲存的檢舉人資料帶入網頁欄位，行政區、路段、交叉路口、違規事實等下拉選單也會自動選好；帶不進去的項目會列出原因。
      - **一鍵上傳本案素材**：點選網頁上傳檔案時可直接挑選已剪輯好的 MP4 與截圖。
      - **合規聲明**：本 App **絕不繞過任何驗證碼（CAPTCHA）、簡訊驗證或法定具名聲明**，所有送件皆由使用者親自確認、輸入驗證碼並送出。
 
@@ -28,22 +28,26 @@
    - 檢舉人個人資料（姓名、身分證字號、電話、Email、地址）使用 **Android Keystore AES-256-GCM** 硬體金鑰加密存於本機，不設任何雲端伺服器、不上傳個資。
    - **GitHub Releases 自動更新**：App 啟動時每 6 小時自動檢查 GitHub Releases 是否有新版 APK（亦可在「設定 → 立即檢查 GitHub 新版本」手動觸發），驗證 HTTPS 官方網域與 SHA-256 後直接下載並呼叫 Android 安裝器原地升級。
    - 支援從相簿或檔案管理器直接「分享影片」到本 App，自動建立草稿並開始解析。
+   - 與行車記錄器 App [Recora](https://github.com/ShiKi5473/Recora) 連動：播放時停在違規的那一刻，按「更多 → 交通違規檢舉」，就會帶著該時刻、錄影時間與 GPS 座標建立案件。
 
 ---
 
 ## 安裝到 POCO F7 Ultra 的步驟
 
-編譯完成的 APK 位於：
-- 正式簽章優化版（推薦安裝）：`app/build/outputs/apk/release/app-release.apk`
-- 除錯版：`app/build/outputs/apk/debug/app-debug.apk`
+> **從 v1.1.1 或更早版本升級注意**：改用正式發行金鑰簽章後，與舊版（debug 簽章）不相容，**第一次升級必須先移除舊版再安裝**（移除會清除 App 內的案件與檢舉人設定，請先記下未送出的案件；已匯出到手機相簿／`Movies` 的素材不受影響）。完成這次重裝後，往後版本即可直接覆蓋更新。
 
-### 方式一：透過 USB + `adb` 安裝（最快）
+編譯／下載的 APK：
+- **一般安裝（推薦）**：直接到 GitHub Releases 下載正式簽章版 `TaichungTrafficReport-v*.apk`。
+- **本機開發測試**：`app/build/outputs/apk/debug/app-debug.apk`。
+- **本機 Release 建置**：未設定下列 4 個簽章環境變數時，Gradle 只會產出未簽章的 `app/build/outputs/apk/release/app-release-unsigned.apk`（無法直接安裝到手機）；有設定環境變數時才會產出已簽章的 `app-release.apk`。
+
+### 方式一：透過 USB + `adb` 安裝（本機測試）
 ```powershell
-adb install -r app\build\outputs\apk\release\app-release.apk
+adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
 ### 方式二：直接傳到手機安裝
-1. 將 `app-release.apk` 傳至 POCO F7 Ultra（USB / 雲端 / 傳檔工具）。
+1. 從 GitHub Releases 下載正式簽章版 APK（或本機已簽章的 `app-release.apk` / `app-debug.apk`）傳至 POCO F7 Ultra。
 2. 在手機檔案管理點擊 APK，允許「安裝未知應用程式」即可安裝。
 
 ---
@@ -57,9 +61,19 @@ adb install -r app\build\outputs\apk\release\app-release.apk
 # 建置 Debug APK
 .\gradlew.bat assembleDebug
 
-# 建置 Release APK (R8 混淆壓縮最佳化)
+# 建置 Release APK (R8 混淆壓縮最佳化)；沒有設定下列環境變數時產出未簽章的 APK
 .\gradlew.bat assembleRelease
 ```
+
+### 發版簽章
+
+推送 `v*` 標籤會由 GitHub Actions 建置、簽章並發佈。正式版一律用同一把金鑰簽章（手機才能直接覆蓋更新），不使用 debug 金鑰；
+需在 Repository secrets 設定下列 4 項，缺少任何一項就會停止發版：
+
+- `RELEASE_KEYSTORE_BASE64`：keystore 檔案的 Base64
+- `RELEASE_KEYSTORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`
+
+本機要簽章時，另以環境變數 `RELEASE_KEYSTORE_PATH` 指定 keystore 路徑，其餘 3 項同名。
 
 ---
 

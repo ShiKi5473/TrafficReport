@@ -31,16 +31,25 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode optional Release Keystore
+      # Updates only install over an APK signed with the same key, so a release must never use another one
+      - name: Decode Release Keystore
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            echo "RELEASE_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
-          else
-            echo "No RELEASE_KEYSTORE_BASE64 secret set; falling back to debug signing."
-          fi
+          for name in RELEASE_KEYSTORE_BASE64 RELEASE_KEYSTORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository secret $name is not set"
+              exit 1
+            fi
+          done
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/release.keystore"
+          keytool -list -keystore "$RUNNER_TEMP/release.keystore" \
+            -storepass:env RELEASE_KEYSTORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" > /dev/null \
+            || { echo "::error::The keystore, its password and the alias do not match"; exit 1; }
+          echo "RELEASE_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
 
       - name: Run Unit Tests
         run: |
@@ -54,13 +63,37 @@ jobs:
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: ./gradlew assembleRelease
 
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          CERTS=$("$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk)
+          echo "$CERTS"
+          if echo "$CERTS" | grep -q "CN=Android Debug"; then
+            echo "::error::The APK is signed with a debug key"
+            exit 1
+          fi
+
+      - name: Verify Tag Matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          EXPECTED="${GITHUB_REF_NAME#v}"
+          ACTUAL=$(python3 -c "import json; print(json.load(open('app/build/outputs/apk/release/output-metadata.json'))['elements'][0]['versionName'])")
+          echo "Tag version: $EXPECTED, APK versionName: $ACTUAL"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match app versionName $ACTUAL"
+            exit 1
+          fi
+
       - name: Prepare Release Artifact
         id: prep
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           fi
+          TAG="${TAG//\//-}" # a manual run may be on a branch such as feat/x
           APK_NAME="TaichungTrafficReport-${TAG}.apk"
           cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
           SHA256=$(sha256sum "$APK_NAME" | awk '{print $1}')
@@ -75,7 +108,11 @@ jobs:
           generate_release_notes: true
           body: |
             ### 臺中交通檢舉小幫手 ${{ steps.prep.outputs.tag }}
-            - 直接於 App 內「設定 → 立即檢查 GitHub 新版本」或下載下方 APK 安裝即可。
+            > **重要更新提醒（從 v1.1.1 或更早版本升級必讀）**
+            > 本次起改用正式發行金鑰簽章，與 v1.1.1 以前的 debug 簽章不相容，**無法直接覆蓋安裝**。
+            > 請先記錄尚未送出的案件資料與檢舉人設定，**解除安裝舊版後再安裝本版**（移除舊版會清除 App 內的案件與個資；已匯出到手機相簿／Movies 的影片與截圖不受影響）。完成這次重裝後，往後新版即可原地升級。
+
+            - 之後可於 App 內「設定 → 立即檢查 GitHub 新版本」或下載下方 APK 安裝。
             - SHA-256: `${{ steps.prep.outputs.sha256 }}`
           files: |
             ${{ steps.prep.outputs.apk_name }}
