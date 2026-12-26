@@ -5,15 +5,18 @@ import tw.taichung.trafficreport.data.model.ReportCase
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 
 /**
- * Memory-safe streaming MP4 GPS telemetry extractor.
+ * Memory-safe MP4 GPS telemetry extractor.
  * Supports:
  * 1. Standard ISO 6709 location metadata (e.g. "+24.1623+120.6401/")
  * 2. Embedded NMEA 0183 streams ($GPRMC/$GNRMC/$GPGGA) in Mio/Garmin/DOD/Polaroid/70mai MP4s
- * 3. Novatek binary `freeGPS ` chunks (Viofo, Masigo, DOD, NT96660/NT96670/NT98529 dashcams)
+ * 3. Novatek binary `freeGPS ` chunks (including Astro LEO3 `moov/gps ` index + `0x10` / marker+12 layout)
+ * 4. Recora clipped/exported MP4 tail `RECGPS01` `free` box
  */
 object Mp4GpsExtractor {
 
@@ -21,6 +24,22 @@ object Mp4GpsExtractor {
     private const val CHUNK_SIZE = 256 * 1024 // 256 KB streaming chunks
     private const val OVERLAP_SIZE = 512
     private const val MAX_SCAN_BYTES = 320L * 1024L * 1024L
+
+    private const val MAX_TOP_BOXES = 64
+    private const val MAX_MOOV_BYTES = 2 shl 20
+    private const val MAX_NOVATEK_RECORDS = 3600
+    private const val NOVATEK_RECORD_BYTES = 0x3C
+
+    private const val MAX_RECGPS_RECORDS = 14_400
+    private const val RECGPS_HEADER_BYTES = 12
+    private const val RECGPS_RECORD_BYTES = 33
+    private const val MAX_RECGPS_BYTES = RECGPS_HEADER_BYTES + MAX_RECGPS_RECORDS * RECGPS_RECORD_BYTES
+    private const val RECGPS_FLAG_PRESENT = 0x01
+    private const val RECGPS_FLAG_FIX = 0x02
+    private const val RECGPS_FLAG_HAS_UTC = 0x04
+
+    private val FREE_GPS_MARKER = "freeGPS ".toByteArray(Charsets.US_ASCII)
+    private val RECGPS_MAGIC = "RECGPS01".toByteArray(Charsets.US_ASCII)
 
     fun parseIso6709Location(locationMeta: String?): GpsTrackPoint? {
         if (locationMeta.isNullOrBlank()) return null
@@ -35,6 +54,162 @@ object Mp4GpsExtractor {
             source = "MP4 ISO-6709 GPS 座標"
         )
     }
+
+    /**
+     * Fast seekable MP4 reader for Astro LEO3 (`moov/gps ` index pointing to `freeGPS ` boxes)
+     * and Recora exported MP4s (top-level `free` box starting with `RECGPS01`).
+     */
+    fun extractFromChannel(channel: FileChannel): List<GpsTrackPoint> =
+        extractFromSource { offset, length -> readChannelAt(channel, offset, length) }
+
+    /** Pure-Kotlin seekable MP4 reader (easy to unit test without Android APIs). */
+    fun extractFromSource(readAt: (offset: Long, length: Int) -> ByteArray): List<GpsTrackPoint> {
+        var pos = 0L
+        repeat(MAX_TOP_BOXES) {
+            val header = readAt(pos, 16)
+            if (header.size < 8) return emptyList()
+            if (!(4..7).all { header[it] in 0x20..0x7E }) return emptyList()
+            var size = u32be(header, 0)
+            var headerLen = 8
+            if (size == 1L) {
+                if (header.size < 16) return emptyList()
+                size = ByteBuffer.wrap(header, 8, 8).long
+                headerLen = 16
+            }
+            val boxType = String(header, 4, 4, Charsets.US_ASCII)
+            if (size == 0L) {
+                return when (boxType) {
+                    "moov" -> readNovatekFromIndex(readAt, parseMoovGpsIndex(readAt(pos + headerLen, MAX_MOOV_BYTES)))
+                    "free" -> readRecoraFreeBox(readAt, pos + headerLen, MAX_RECGPS_BYTES.toLong(), header, headerLen)
+                    else -> emptyList()
+                }
+            }
+            if (size < headerLen) return emptyList()
+            val bodyLen = size - headerLen
+            when (boxType) {
+                "moov" -> if (bodyLen <= MAX_MOOV_BYTES) {
+                    val index = parseMoovGpsIndex(readAt(pos + headerLen, bodyLen.toInt()))
+                    if (index != null) {
+                        val pts = readNovatekFromIndex(readAt, index)
+                        if (pts.isNotEmpty()) return pts
+                    }
+                }
+                "free" -> {
+                    val pts = readRecoraFreeBox(readAt, pos + headerLen, bodyLen, header, headerLen)
+                    if (pts.isNotEmpty()) return pts
+                }
+            }
+            if (size > Long.MAX_VALUE - pos - 16) return emptyList()
+            pos += size
+        }
+        return emptyList()
+    }
+
+    private fun readChannelAt(channel: FileChannel, offset: Long, length: Int): ByteArray {
+        if (offset < 0 || length <= 0) return ByteArray(0)
+        val buf = ByteBuffer.allocate(length)
+        var pos = offset
+        while (buf.hasRemaining()) {
+            val n = channel.read(buf, pos)
+            if (n <= 0) break
+            pos += n
+        }
+        return buf.array().copyOf(buf.position())
+    }
+
+    private fun parseMoovGpsIndex(moov: ByteArray): List<Pair<Long, Int>>? {
+        var pos = 0
+        while (pos + 8 <= moov.size) {
+            val size = u32be(moov, pos)
+            if (size < 8 || pos + size > moov.size) return null
+            if (String(moov, pos + 4, 4, Charsets.US_ASCII) == "gps ") {
+                val start = pos + 8
+                val end = pos + size.toInt()
+                if (end - start < 8) return null
+                val count = u32be(moov, start + 4)
+                if (count > (end - start - 8) / 8 || count > MAX_NOVATEK_RECORDS) return null
+                return (0 until count.toInt()).map { i ->
+                    val p = start + 8 + i * 8
+                    u32be(moov, p) to u32be(moov, p + 4).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                }
+            }
+            pos += size.toInt()
+        }
+        return null
+    }
+
+    private fun readNovatekFromIndex(
+        readAt: (offset: Long, length: Int) -> ByteArray,
+        index: List<Pair<Long, Int>>?
+    ): List<GpsTrackPoint> {
+        if (index == null) return emptyList()
+        val points = ArrayList<GpsTrackPoint>(index.size)
+        index.forEachIndexed { secIndex, (offset, size) ->
+            if (size < NOVATEK_RECORD_BYTES) return@forEachIndexed
+            val rec = readAt(offset, NOVATEK_RECORD_BYTES)
+            if (rec.size < NOVATEK_RECORD_BYTES || !matchesAt(rec, 4, FREE_GPS_MARKER)) return@forEachIndexed
+            // Astro LEO3 layout: 0x04='freeGPS ', 0x10=LE time/date/coord/speed (km/h)
+            parseNovatekAtOffset(rec, 0x10, secIndex, speedIsKmh = true)?.let { points += it }
+        }
+        return points
+    }
+
+    private fun readRecoraFreeBox(
+        readAt: (offset: Long, length: Int) -> ByteArray,
+        bodyPos: Long,
+        bodyLen: Long,
+        header: ByteArray,
+        headerLen: Int
+    ): List<GpsTrackPoint> {
+        if (bodyLen < RECGPS_HEADER_BYTES) return emptyList()
+        if (headerLen == 8 && (header.size < 16 || !matchesAt(header, 8, RECGPS_MAGIC))) {
+            return emptyList()
+        }
+        val toRead = minOf(bodyLen, MAX_RECGPS_BYTES.toLong()).toInt()
+        return parseRecoraGpsBody(readAt(bodyPos, toRead))
+    }
+
+    internal fun parseRecoraGpsBody(body: ByteArray, offset: Int = 0): List<GpsTrackPoint> {
+        val avail = body.size - offset
+        if (avail < RECGPS_HEADER_BYTES || !matchesAt(body, offset, RECGPS_MAGIC)) return emptyList()
+        val buf = ByteBuffer.wrap(body, offset, avail)
+        val countLong = buf.getInt(offset + 8).toLong() and 0xFFFF_FFFFL
+        if (countLong == 0L || countLong > MAX_RECGPS_RECORDS) return emptyList()
+        val count = countLong.toInt()
+        val needed = RECGPS_HEADER_BYTES.toLong() + count.toLong() * RECGPS_RECORD_BYTES.toLong()
+        if (avail.toLong() < needed) return emptyList()
+        val points = ArrayList<GpsTrackPoint>(count)
+        for (i in 0 until count) {
+            val recOff = offset + RECGPS_HEADER_BYTES + i * RECGPS_RECORD_BYTES
+            val flags = body[recOff].toInt() and 0xFF
+            if ((flags and RECGPS_FLAG_PRESENT) == 0 || (flags and RECGPS_FLAG_FIX) == 0) continue
+            val epochSec = buf.getLong(recOff + 1)
+            val lat = buf.getDouble(recOff + 9)
+            val lon = buf.getDouble(recOff + 17)
+            val speedRaw = buf.getFloat(recOff + 25).toDouble()
+            if (!NmeaParser.isValidCoordinate(lat, lon)) continue
+            val taipeiTime = if ((flags and RECGPS_FLAG_HAS_UTC) != 0) {
+                runCatching {
+                    Instant.ofEpochSecond(epochSec).atZone(ReportCase.TAIPEI_ZONE).toLocalDateTime()
+                }.getOrNull()?.takeIf { it.year in 2015..2035 }
+            } else {
+                null
+            }
+            points += GpsTrackPoint(
+                timestampOffsetMs = i * 1000L,
+                latitude = lat,
+                longitude = lon,
+                speedKmh = if (speedRaw.isFinite() && speedRaw in 0.0..300.0) speedRaw else null,
+                utcTime = taipeiTime,
+                source = "MP4 Recora GPS 軌跡"
+            )
+        }
+        return points
+    }
+
+    private fun u32be(buf: ByteArray, at: Int): Long =
+        ((buf[at].toLong() and 0xFF) shl 24) or ((buf[at + 1].toLong() and 0xFF) shl 16) or
+            ((buf[at + 2].toLong() and 0xFF) shl 8) or (buf[at + 3].toLong() and 0xFF)
 
     /**
      * Streams through an MP4 InputStream in bounded 256KB chunks (zero OOM risk on 4K dashcam files)
@@ -63,6 +238,10 @@ object Mp4GpsExtractor {
             System.arraycopy(readBuf, 0, combined, prevTailLen, read)
 
             // Only emit records that end in the newly read region (>= prevTailLen) to avoid overlap duplicates
+            val recoraPts = scanRecoraGpsChunks(combined, minEndExclusive = prevTailLen)
+            if (recoraPts.isNotEmpty()) {
+                points += recoraPts
+            }
             points += scanNovatekBinaryChunks(combined, points.size, minEndExclusive = prevTailLen)
 
             val ascii = extractPrintableNmeaSlices(combined, minEndExclusive = prevTailLen)
@@ -88,22 +267,35 @@ object Mp4GpsExtractor {
         return distributeTimestamps(deduplicated, videoDurationMs)
     }
 
+    private fun scanRecoraGpsChunks(data: ByteArray, minEndExclusive: Int = 0): List<GpsTrackPoint> {
+        var i = 0
+        while (i <= data.size - RECGPS_HEADER_BYTES) {
+            if (matchesAt(data, i, RECGPS_MAGIC)) {
+                val count = ByteBuffer.wrap(data, i + 8, 4).int.toLong() and 0xFFFF_FFFFL
+                val needed = RECGPS_HEADER_BYTES.toLong() + count * RECGPS_RECORD_BYTES.toLong()
+                if (count in 1..MAX_RECGPS_RECORDS && i + needed <= data.size && i + needed > minEndExclusive) {
+                    val pts = parseRecoraGpsBody(data, i)
+                    if (pts.isNotEmpty()) return pts
+                }
+            }
+            i++
+        }
+        return emptyList()
+    }
+
     internal fun scanNovatekBinaryChunks(
         data: ByteArray,
         startIndex: Int,
         minEndExclusive: Int = 0
     ): List<GpsTrackPoint> {
         val found = mutableListOf<GpsTrackPoint>()
-        val marker = byteArrayOf(
-            'f'.code.toByte(), 'r'.code.toByte(), 'e'.code.toByte(), 'e'.code.toByte(),
-            'G'.code.toByte(), 'P'.code.toByte(), 'S'.code.toByte(), ' '.code.toByte()
-        )
         var i = 0
         var idx = startIndex
-        while (i <= data.size - 80) {
-            if (matchesAt(data, i, marker)) {
+        while (i <= data.size - 52) {
+            if (matchesAt(data, i, FREE_GPS_MARKER)) {
                 val parsedWithEnd = parseNovatekAtOffset(data, i + 48, idx)?.let { it to (i + 88) }
                     ?: parseNovatekAtOffset(data, i + 16, idx)?.let { it to (i + 56) }
+                    ?: parseNovatekAtOffset(data, i + 12, idx, speedIsKmh = true)?.let { it to (i + 52) }
                     ?: parseNovatekAtOffset(data, i + 8, idx)?.let { it to (i + 48) }
                 if (parsedWithEnd != null) {
                     val (pt, endPos) = parsedWithEnd
@@ -111,7 +303,7 @@ object Mp4GpsExtractor {
                         found += pt
                         idx++
                     }
-                    i += 64
+                    i += 52
                     continue
                 }
             }
@@ -120,7 +312,12 @@ object Mp4GpsExtractor {
         return found
     }
 
-    private fun parseNovatekAtOffset(data: ByteArray, offset: Int, idx: Int): GpsTrackPoint? {
+    private fun parseNovatekAtOffset(
+        data: ByteArray,
+        offset: Int,
+        idx: Int,
+        speedIsKmh: Boolean = false
+    ): GpsTrackPoint? {
         if (offset + 40 > data.size) return null
         val buf = ByteBuffer.wrap(data, offset, 40).order(ByteOrder.LITTLE_ENDIAN)
         val hour = buf.int
@@ -137,7 +334,7 @@ object Mp4GpsExtractor {
 
         val latRaw = buf.float.toDouble()
         val lonRaw = buf.float.toDouble()
-        val speedKnots = buf.float.toDouble()
+        val speedVal = buf.float.toDouble()
 
         if (active != 'A') return null
         if (ns != 'N' && ns != 'S') return null
@@ -159,11 +356,17 @@ object Mp4GpsExtractor {
                 .toLocalDateTime()
         }.getOrNull()
 
+        val speedKmh = if (speedIsKmh) {
+            if (speedVal.isFinite() && speedVal in 0.0..300.0) speedVal else null
+        } else {
+            if (speedVal.isFinite() && speedVal in 0.0..200.0) speedVal * 1.852 else null
+        }
+
         return GpsTrackPoint(
             timestampOffsetMs = idx * 1000L,
             latitude = lat,
             longitude = lon,
-            speedKmh = if (speedKnots in 0.0..200.0) speedKnots * 1.852 else null,
+            speedKmh = speedKmh,
             utcTime = taipeiTime,
             source = "MP4 Novatek GPS 軌跡"
         )

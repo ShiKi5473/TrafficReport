@@ -35,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
@@ -263,6 +264,14 @@ private fun VideoAndTrimTab(
                 )
             }
             viewModel.attachNewVideo(uri)
+        }
+    }
+
+    val extraVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addExtraEvidenceVideos(uris)
         }
     }
 
@@ -529,7 +538,7 @@ private fun VideoAndTrimTab(
             ) {
                 Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("擷取原始截圖 (${reportCase.snapshotPaths.size}/4)")
+                Text("擷取原始截圖 (${reportCase.snapshotPaths.size}，總檔 ${reportCase.totalEvidenceFileCount()}/5)")
             }
         }
 
@@ -683,6 +692,85 @@ private fun VideoAndTrimTab(
                         color = MaterialTheme.colorScheme.secondary,
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+        }
+
+        // Case Evidence File List Card (primary + extra videos + snapshots, <= 5 files / 100 MB)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val totalCount = reportCase.totalEvidenceFileCount()
+                val totalMb = state.totalPackageBytes / (1024.0 * 1024.0)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("本案佐證檔案清單", fontWeight = FontWeight.Bold)
+                    Text(
+                        "$totalCount / ${ReportCase.MAX_PORTAL_FILES} 檔 · ${"%.1f".format(totalMb)} / 100 MB",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (totalCount > ReportCase.MAX_PORTAL_FILES || state.totalPackageBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                    )
+                }
+
+                if (reportCase.exportedVideoPath.isNotBlank()) {
+                    val mb = reportCase.exportedVideoSizeBytes / (1024.0 * 1024.0)
+                    Text(
+                        "• 主影片（已剪輯）：${File(reportCase.exportedVideoPath).name}（${"%.2f".format(mb)} MB）",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else if (reportCase.sourceVideoUri.isNotBlank()) {
+                    Text(
+                        "• 主影片（原檔，未剪輯可直接上傳）：${reportCase.sourceVideoName.ifBlank { "原始影片" }}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                reportCase.extraVideoPaths.forEach { path ->
+                    val f = File(path)
+                    val mb = if (f.exists()) f.length() / (1024.0 * 1024.0) else 0.0
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "• 其他影片：${f.name}（${"%.2f".format(mb)} MB）",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { viewModel.removeExtraEvidenceVideo(path) },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "移除影片", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+
+                if (reportCase.snapshotPaths.isNotEmpty()) {
+                    Text(
+                        "• 違規截圖：${reportCase.snapshotPaths.size} 張",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { extraVideoPicker.launch(arrayOf("video/*")) },
+                    enabled = totalCount < ReportCase.MAX_PORTAL_FILES,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("加入其他佐證影片（可多選）")
                 }
             }
         }
@@ -1185,6 +1273,13 @@ private fun ReviewAndSubmitTab(
     val blockingIssues = issues.filter { it.isBlocking }
     val warningIssues = issues.filterNot { it.isBlocking }
     var showBlockingWarningDialog by remember { mutableStateOf(false) }
+    val reviewExtraVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addExtraEvidenceVideos(uris)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1238,8 +1333,9 @@ private fun ReviewAndSubmitTab(
                 Text("• 違規項目：${ViolationCatalog.findById(reportCase.violationItemId)?.title ?: "未選"}")
                 Text("• 事實說明：${reportCase.violationDescription.ifBlank { "未填" }}")
                 val fileCount = reportCase.totalEvidenceFileCount()
+                val videoCount = reportCase.totalVideoFileCount()
                 val totalMb = state.totalPackageBytes / (1024.0 * 1024.0)
-                Text("• 佐證素材：$fileCount / 5 檔（合計 ${"%.2f".format(totalMb)} / 100 MB：含影片與 ${reportCase.snapshotPaths.size} 張截圖）")
+                Text("• 佐證素材：$fileCount / 5 檔（合計 ${"%.2f".format(totalMb)} / 100 MB：含 $videoCount 支影片與 ${reportCase.snapshotPaths.size} 張截圖）")
                 if (reportCase.portalCaseNumber.isNotBlank()) {
                     Text(
                         "• 已記錄案號：${reportCase.portalCaseNumber}（密碼：${reportCase.portalQueryPassword}）",
@@ -1258,7 +1354,18 @@ private fun ReviewAndSubmitTab(
             ) {
                 Icon(Icons.Default.ContentCut, null)
                 Spacer(Modifier.width(6.dp))
-                Text("先匯出剪輯好的 MP4 影片")
+                Text("剪輯縮短主影片（原檔也可直接上傳）")
+            }
+        }
+
+        if (reportCase.totalEvidenceFileCount() < ReportCase.MAX_PORTAL_FILES) {
+            OutlinedButton(
+                onClick = { reviewExtraVideoPicker.launch(arrayOf("video/*")) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Add, null)
+                Spacer(Modifier.width(6.dp))
+                Text("加入其他佐證影片（${reportCase.totalEvidenceFileCount()}/5 檔）")
             }
         }
 

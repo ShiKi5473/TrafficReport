@@ -48,6 +48,9 @@ class ReportRepository(
             if (reportCase.exportedVideoPath.isNotBlank()) {
                 runCatching { File(reportCase.exportedVideoPath).delete() }
             }
+            reportCase.extraVideoPaths.forEach { path ->
+                runCatching { File(path).delete() }
+            }
             reportCase.snapshotPaths.forEach { path ->
                 runCatching { File(path).delete() }
             }

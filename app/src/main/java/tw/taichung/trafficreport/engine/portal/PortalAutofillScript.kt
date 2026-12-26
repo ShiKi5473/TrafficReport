@@ -55,6 +55,39 @@ object PortalAutofillScript {
         """
     )
 
+    /** Opens the portal's evidence file input if no files are attached yet. Returns `{state, count}`. */
+    val TRIGGER_FILE_PICKER_JS: String = script(
+        """
+        var count = Array.isArray(vm.photos) ? vm.photos.length : 0;
+        if (count > 0) return JSON.stringify({ state: 'already_attached', count: count });
+        var input = vm.${'$'}refs && vm.${'$'}refs.extFile;
+        if (!input || typeof input.click !== 'function') return JSON.stringify({ state: 'no_input' });
+        input.click();
+        return JSON.stringify({ state: 'ok', count: 0 });
+        """
+    )
+
+    /** Scrolls the evidence upload section into view so the user can tap 「加入檔案」 directly. */
+    val SCROLL_TO_UPLOAD_JS: String = script(
+        """
+        var input = vm.${'$'}refs && vm.${'$'}refs.extFile;
+        var target = input && input.parentElement;
+        if (target && typeof target.scrollIntoView === 'function') {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return JSON.stringify({ state: 'ok' });
+        }
+        return JSON.stringify({ state: 'no_input' });
+        """
+    )
+
+    /** Returns how many evidence files are currently attached on the portal page. */
+    val PHOTOS_COUNT_JS: String = script(
+        """
+        var count = Array.isArray(vm.photos) ? vm.photos.length : 0;
+        return JSON.stringify({ state: 'ok', count: count });
+        """
+    )
+
     /** Runs [body] with `vm` bound to the report form component. `state` is ok / untrusted / no_form / error. */
     private fun script(body: String): String = """
         (function() {

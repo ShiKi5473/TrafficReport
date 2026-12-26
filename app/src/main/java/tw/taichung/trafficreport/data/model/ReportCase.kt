@@ -42,6 +42,7 @@ data class ReportCase(
     // Exported evidence files
     val exportedVideoPath: String = "",
     val exportedVideoSizeBytes: Long = 0L,
+    val extraVideoPaths: List<String> = emptyList(),
     val snapshotPaths: List<String> = emptyList(),
 
     // Violation Date & Time (Taichung format: yyyy-MM-dd + HHmm)
@@ -103,7 +104,7 @@ data class ReportCase(
             }
             if (kilometer.isNotBlank()) append(" ${kilometer}公里處")
             if (crossRoad.isNotBlank()) append(" 與 $crossRoad 路口")
-            if (locationNote.isNotBlank()) {
+            if (locationNote.isNotBlank() && !isGeneratedLocationNote(locationNote.trim())) {
                 if (isNotEmpty()) append(" ")
                 append("($locationNote)")
             }
@@ -146,10 +147,14 @@ data class ReportCase(
         return runCatching { LocalDate.parse(violationDate.trim(), DATE_FMT) }.getOrNull()
     }
 
-    fun totalEvidenceFileCount(): Int {
-        val videoCount = if (exportedVideoPath.isNotBlank()) 1 else 0
-        return videoCount + snapshotPaths.count { it.isNotBlank() }
-    }
+    fun hasPrimaryVideo(): Boolean =
+        exportedVideoPath.isNotBlank() || sourceVideoUri.isNotBlank()
+
+    fun totalVideoFileCount(): Int =
+        (if (hasPrimaryVideo()) 1 else 0) + extraVideoPaths.count { it.isNotBlank() }
+
+    fun totalEvidenceFileCount(): Int =
+        totalVideoFileCount() + snapshotPaths.count { it.isNotBlank() }
 
     /**
      * Validates all mandatory Taichung Police tvrweb portal constraints,
@@ -258,6 +263,9 @@ data class ReportCase(
         const val MAX_PORTAL_TOTAL_BYTES = 100L * 1024L * 1024L
         /** Matches the Taichung portal's own date rule (`min: -6`, 7 days inclusive). */
         const val MAX_REPORT_DAYS_BACK = 6L
+
+        fun isGeneratedLocationNote(note: String): Boolean =
+            note.startsWith("GPS ") && ("請手動確認路段" in note || "請確認門牌或路口" in note)
 
         fun fromEpochMillisToTaipei(millis: Long): LocalDateTime =
             Instant.ofEpochMilli(millis).atZone(TAIPEI_ZONE).toLocalDateTime()

@@ -248,6 +248,6 @@ class PortalAutofiller(private val eval: suspend (String) -> JSONObject?) {
         }
 
         internal fun isGeneratedLocationNote(note: String): Boolean =
-            note.startsWith("GPS ") && ("請手動確認路段" in note || "請確認門牌或路口" in note)
+            ReportCase.isGeneratedLocationNote(note)
     }
 }

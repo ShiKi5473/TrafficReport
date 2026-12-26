@@ -7,13 +7,23 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import tw.taichung.trafficreport.data.model.ReportCase
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+
+data class PortalUploadFile(
+    val uri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    val isVideo: Boolean
+)
 
 /**
  * Captures unedited full-frame JPEG evidence snapshots from dashcam video,
@@ -156,11 +166,164 @@ class EvidencePackager(private val context: Context) {
             }
         }
 
-    fun calculateTotalPackageBytes(videoPath: String, snapshotPaths: List<String>): Long {
+    suspend fun copyExtraEvidenceVideo(sourceUri: Uri, caseId: Long, displayName: String): File? =
+        withContext(Dispatchers.IO) {
+            val rawExt = displayName.substringAfterLast('.', "").lowercase()
+            val safeExt = if (rawExt in SUPPORTED_VIDEO_EXTENSIONS) rawExt else "mp4"
+            val stem = displayName.substringBeforeLast('.')
+                .replace(Regex("""[^A-Za-z0-9_\-\u4e00-\u9fa5]"""), "_")
+                .trim('_')
+                .take(24)
+                .ifBlank { "extra_video" }
+            val suffix = UUID.randomUUID().toString().take(6)
+            val outFile = File(caseEvidenceDir(caseId), "${stem}_$suffix.$safeExt")
+            runCatching {
+                context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IOException("Unable to open extra video stream")
+                outFile
+            }.onFailure {
+                runCatching { outFile.delete() }
+            }.getOrNull()
+        }
+
+    fun resolveUriSizeBytes(uriString: String): Long {
+        if (uriString.isBlank()) return 0L
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return 0L
+        if (uri.scheme == "file") {
+            val f = uri.path?.let { File(it) } ?: return 0L
+            return if (f.exists()) f.length() else 0L
+        }
+        val fromMeta = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+            }
+        }.getOrNull()
+        if (fromMeta != null && fromMeta > 0L) return fromMeta
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                if (afd.length >= 0L) afd.length else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        if (uri.scheme == "file") return uri.path?.let { File(it).name } ?: "video.mp4"
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "video.mp4"
+    }
+
+    /**
+     * Builds the list of uploadable files for the Taichung Police portal:
+     * trimmed primary MP4 (or untrimmed original video if not yet trimmed),
+     * all extra evidence videos, and all captured snapshots.
+     */
+    suspend fun preparePortalUploadFiles(reportCase: ReportCase): List<PortalUploadFile> =
+        withContext(Dispatchers.IO) {
+            val authority = "${context.packageName}.fileprovider"
+            val result = mutableListOf<PortalUploadFile>()
+
+            // 1. Primary video (prefer trimmed export, else fall back to original source video)
+            val exportedFile = reportCase.exportedVideoPath.takeIf { it.isNotBlank() }?.let { File(it) }
+            if (exportedFile != null && exportedFile.exists() && exportedFile.length() > 0L) {
+                runCatching { FileProvider.getUriForFile(context, authority, exportedFile) }.getOrNull()?.let { uri ->
+                    result += PortalUploadFile(uri, exportedFile.name, exportedFile.length(), isVideo = true)
+                }
+            } else if (reportCase.sourceVideoUri.isNotBlank()) {
+                val srcUri = Uri.parse(reportCase.sourceVideoUri)
+                val name = reportCase.sourceVideoName.ifBlank { resolveDisplayName(srcUri) }
+                val ext = name.substringAfterLast('.', "").lowercase()
+                when (srcUri.scheme) {
+                    "file" -> {
+                        val f = srcUri.path?.let { File(it) }
+                        if (f != null && f.exists() && f.length() > 0L) {
+                            val providerUri = runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()
+                            if (providerUri != null) {
+                                result += PortalUploadFile(providerUri, f.name, f.length(), isVideo = true)
+                            }
+                        }
+                    }
+                    "content" -> {
+                        val size = resolveUriSizeBytes(reportCase.sourceVideoUri)
+                        if (ext in SUPPORTED_VIDEO_EXTENSIONS) {
+                            result += PortalUploadFile(srcUri, name, size, isVideo = true)
+                        } else {
+                            // Copy to a file with a supported .mp4 extension so the portal accepts it
+                            val target = File(caseEvidenceDir(reportCase.id), "source_upload.mp4")
+                            val ok = if (target.exists() && target.length() > 0L) {
+                                true
+                            } else {
+                                runCatching {
+                                    context.contentResolver.openInputStream(srcUri)?.use { input ->
+                                        FileOutputStream(target).use { output -> input.copyTo(output, 64 * 1024) }
+                                    } ?: throw IOException("Cannot open source video")
+                                    true
+                                }.getOrElse {
+                                    runCatching { target.delete() }
+                                    false
+                                }
+                            }
+                            if (ok) {
+                                runCatching { FileProvider.getUriForFile(context, authority, target) }.getOrNull()?.let { uri ->
+                                    result += PortalUploadFile(uri, target.name, target.length(), isVideo = true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Extra evidence videos
+            reportCase.extraVideoPaths.forEach { path ->
+                if (path.isNotBlank()) {
+                    val f = File(path)
+                    if (f.exists() && f.length() > 0L) {
+                        runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()?.let { uri ->
+                            result += PortalUploadFile(uri, f.name, f.length(), isVideo = true)
+                        }
+                    }
+                }
+            }
+
+            // 3. Snapshots
+            reportCase.snapshotPaths.forEach { path ->
+                if (path.isNotBlank()) {
+                    val f = File(path)
+                    if (f.exists() && f.length() > 0L) {
+                        runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()?.let { uri ->
+                            result += PortalUploadFile(uri, f.name, f.length(), isVideo = false)
+                        }
+                    }
+                }
+            }
+            result
+        }
+
+    fun calculateTotalPackageBytes(
+        videoPath: String,
+        snapshotPaths: List<String>,
+        sourceVideoUri: String = "",
+        extraVideoPaths: List<String> = emptyList()
+    ): Long {
         var total = 0L
-        if (videoPath.isNotBlank()) {
-            val f = File(videoPath)
-            if (f.exists()) total += f.length()
+        val exported = videoPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (exported != null && exported.exists()) {
+            total += exported.length()
+        } else if (sourceVideoUri.isNotBlank()) {
+            total += resolveUriSizeBytes(sourceVideoUri)
+        }
+        for (p in extraVideoPaths) {
+            if (p.isNotBlank()) {
+                val f = File(p)
+                if (f.exists()) total += f.length()
+            }
         }
         for (p in snapshotPaths) {
             if (p.isNotBlank()) {
@@ -175,5 +338,9 @@ class EvidencePackager(private val context: Context) {
         if (bytes <= 0L) return "0 MB"
         val mb = bytes / (1024.0 * 1024.0)
         return if (mb >= 1.0) "%.2f MB".format(mb) else "%.0f KB".format(bytes / 1024.0)
+    }
+
+    companion object {
+        val SUPPORTED_VIDEO_EXTENSIONS = setOf("mp4", "mov", "wmv", "avi", "3gp")
     }
 }

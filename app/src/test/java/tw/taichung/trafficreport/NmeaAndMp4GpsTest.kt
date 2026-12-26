@@ -126,6 +126,114 @@ class NmeaAndMp4GpsTest {
         assertTrue(track.any { it.source.contains("Novatek") })
     }
 
+    @Test
+    fun extractsAstroLeo3MoovGpsIndexAndPlus12StreamLayout() {
+        // Build one Astro LEO3 freeGPS box (0x3C bytes): 0x04='freeGPS ', 0x10=LE fields, speed in km/h
+        val freeGpsBox = ByteArray(0x3C)
+        ByteBuffer.wrap(freeGpsBox).putInt(0, 0x3C)
+        "freeGPS ".toByteArray(Charsets.US_ASCII).copyInto(freeGpsBox, 4)
+        ByteBuffer.wrap(freeGpsBox, 0x10, 0x2C).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(6)      // hour UTC
+            putInt(30)     // minute
+            putInt(15)     // second
+            putInt(2026)   // year
+            putInt(12)     // month
+            putInt(24)     // day
+            put('A'.code.toByte())
+            put('N'.code.toByte())
+            put('E'.code.toByte())
+            put(0)
+            putFloat(2409.7080f)  // ~24.1618
+            putFloat(12038.8080f) // ~120.6468
+            putFloat(42.5f)       // km/h directly
+            putFloat(90.0f)       // course
+        }
+
+        // Build top-level moov box with child 'gps ' box pointing to offset 64
+        val gpsChild = ByteBuffer.allocate(24).apply {
+            putInt(24)
+            put("gps ".toByteArray(Charsets.US_ASCII))
+            putInt(0x101) // version
+            putInt(1)     // count
+            putInt(64)    // offset of freeGPS box in file
+            putInt(0x3C)  // size
+        }.array()
+        val moovBox = ByteBuffer.allocate(8 + gpsChild.size).apply {
+            putInt(8 + gpsChild.size)
+            put("moov".toByteArray(Charsets.US_ASCII))
+            put(gpsChild)
+        }.array()
+
+        val fakeMp4 = ByteArray(64 + freeGpsBox.size)
+        moovBox.copyInto(fakeMp4, 0)
+        freeGpsBox.copyInto(fakeMp4, 64)
+
+        val indexed = Mp4GpsExtractor.extractFromSource { offset, length ->
+            val start = offset.toInt().coerceIn(0, fakeMp4.size)
+            val end = (start + length).coerceAtMost(fakeMp4.size)
+            fakeMp4.copyOfRange(start, end)
+        }
+        assertEquals(1, indexed.size)
+        assertEquals(24.1618, indexed[0].latitude, 0.0005)
+        assertEquals(120.6468, indexed[0].longitude, 0.0005)
+        assertEquals(42.5, indexed[0].speedKmh!!, 0.1)
+        assertEquals(14, indexed[0].utcTime!!.hour) // UTC 06 -> Taipei 14
+
+        // Streaming fallback at marker + 12 should also parse the exact same box
+        val streamed = Mp4GpsExtractor.extractFromStream(ByteArrayInputStream(freeGpsBox + ByteArray(16)))
+        assertEquals(1, streamed.size)
+        assertEquals(24.1618, streamed[0].latitude, 0.0005)
+        assertEquals(42.5, streamed[0].speedKmh!!, 0.1)
+    }
+
+    @Test
+    fun extractsRecoraTailRecgps01BoxFromSourceAndStream() {
+        val count = 2
+        val bodyLen = 12 + count * 33
+        val box = ByteBuffer.allocate(8 + bodyLen).apply {
+            putInt(8 + bodyLen)
+            put("free".toByteArray(Charsets.US_ASCII))
+            put("RECGPS01".toByteArray(Charsets.US_ASCII))
+            putInt(count)
+            // Record 0: invalid fix (skipped)
+            put(0x01)
+            position(position() + 32)
+            // Record 1: valid fix with UTC (2026-12-24T00:30:05Z -> Taipei 08:30:05)
+            put(0x07) // PRESENT | FIX | HAS_UTC
+            putLong(java.time.Instant.parse("2026-12-24T00:30:05Z").epochSecond)
+            putDouble(24.1618)
+            putDouble(120.6468)
+            putFloat(50.0f)
+            putFloat(180.0f)
+        }.array()
+
+        val dummyMoov = ByteBuffer.allocate(16).apply {
+            putInt(16)
+            put("moov".toByteArray(Charsets.US_ASCII))
+            putLong(0L)
+        }.array()
+        val fakeMp4 = dummyMoov + box
+
+        val indexed = Mp4GpsExtractor.extractFromSource { offset, length ->
+            val start = offset.toInt().coerceIn(0, fakeMp4.size)
+            val end = (start + length).coerceAtMost(fakeMp4.size)
+            fakeMp4.copyOfRange(start, end)
+        }
+        assertEquals(1, indexed.size)
+        assertEquals(1000L, indexed[0].timestampOffsetMs)
+        assertEquals(24.1618, indexed[0].latitude, 0.0001)
+        assertEquals(120.6468, indexed[0].longitude, 0.0001)
+        assertEquals(50.0, indexed[0].speedKmh!!, 0.1)
+        assertEquals(8, indexed[0].utcTime!!.hour)
+        assertEquals(30, indexed[0].utcTime!!.minute)
+        assertTrue(indexed[0].source.contains("Recora"))
+
+        val streamed = Mp4GpsExtractor.extractFromStream(ByteArrayInputStream(fakeMp4))
+        assertEquals(1, streamed.size)
+        assertEquals(24.1618, streamed[0].latitude, 0.0001)
+        assertEquals(120.6468, streamed[0].longitude, 0.0001)
+    }
+
     private fun computeNmeaChecksum(payload: String): String {
         var xor = 0
         for (ch in payload) xor = xor xor ch.code

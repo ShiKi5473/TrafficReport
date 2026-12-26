@@ -23,6 +23,7 @@ data class ReportCaseEntity(
 
     val exportedVideoPath: String,
     val exportedVideoSizeBytes: Long,
+    val extraVideoPathsSerialized: String = "",
     val snapshotPathsSerialized: String,
 
     val violationDate: String,
@@ -66,6 +67,10 @@ data class ReportCaseEntity(
         trimEndMs = trimEndMs,
         exportedVideoPath = exportedVideoPath,
         exportedVideoSizeBytes = exportedVideoSizeBytes,
+        extraVideoPaths = extraVideoPathsSerialized
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() },
         snapshotPaths = snapshotPathsSerialized
             .split("\n")
             .map { it.trim() }
@@ -109,6 +114,10 @@ data class ReportCaseEntity(
             trimEndMs = model.trimEndMs,
             exportedVideoPath = model.exportedVideoPath,
             exportedVideoSizeBytes = model.exportedVideoSizeBytes,
+            extraVideoPathsSerialized = model.extraVideoPaths
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n"),
             snapshotPathsSerialized = model.snapshotPaths
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }

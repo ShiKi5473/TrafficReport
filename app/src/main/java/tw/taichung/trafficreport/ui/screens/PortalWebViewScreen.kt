@@ -79,6 +79,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -88,6 +89,8 @@ import tw.taichung.trafficreport.data.model.CaseStatus
 import tw.taichung.trafficreport.data.model.ReportCase
 import tw.taichung.trafficreport.data.model.ReporterProfile
 import tw.taichung.trafficreport.data.model.ViolationCatalog
+import tw.taichung.trafficreport.engine.media.PortalUploadFile
+import tw.taichung.trafficreport.engine.portal.PortalAutofillScript
 import tw.taichung.trafficreport.engine.portal.PortalAutofiller
 import tw.taichung.trafficreport.engine.portal.PortalFillResult
 import tw.taichung.trafficreport.engine.portal.TaichungPortalConfig
@@ -115,13 +118,19 @@ fun PortalWebViewScreen(
     var showFileAttachDialog by remember { mutableStateOf(false) }
     var singleFileOnly by remember { mutableStateOf(false) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var preparedUploadFiles by remember { mutableStateOf<List<PortalUploadFile>>(emptyList()) }
+    var autoAttachPendingUris by remember { mutableStateOf<Array<Uri>?>(null) }
     var isFilling by remember { mutableStateOf(false) }
     var fillJob by remember { mutableStateOf<Job?>(null) }
     var fillResult by remember { mutableStateOf<PortalFillResult.Filled?>(null) }
 
     LaunchedEffect(caseId) {
-        reportCase = app.repository.getCaseById(caseId)
+        val loaded = app.repository.getCaseById(caseId)
+        reportCase = loaded
         profile = app.profileStore.getProfileOnce()
+        if (loaded != null) {
+            preparedUploadFiles = app.evidencePackager.preparePortalUploadFiles(loaded)
+        }
     }
 
     // Properly forward lifecycle events and destroy WebView + cancel pending file callbacks on leave
@@ -242,10 +251,62 @@ fun PortalWebViewScreen(
                                     when (val result = PortalAutofiller(wv::evaluateJson).fill(currentCase, profile)) {
                                         is PortalFillResult.Failed ->
                                             Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
-                                        is PortalFillResult.Filled -> if (result.notes.isEmpty() && result.lawChoices.isEmpty()) {
-                                            Toast.makeText(context, "已帶入 ${result.count} 個欄位，請核對後加入檔案", Toast.LENGTH_LONG).show()
-                                        } else {
-                                            fillResult = result
+                                        is PortalFillResult.Filled -> {
+                                            val files = app.evidencePackager.preparePortalUploadFiles(currentCase)
+                                            preparedUploadFiles = files
+                                            val extraNotes = mutableListOf<String>()
+                                            var attachedCount = 0
+                                            if (files.isNotEmpty()) {
+                                                val totalBytes = files.sumOf { it.sizeBytes }
+                                                when {
+                                                    files.size > TaichungPortalConfig.MAX_FILE_COUNT ->
+                                                        extraNotes += "佐證檔案：目前共 ${files.size} 檔，超過官網 5 檔上限，請先回案件頁移除部分檔案"
+                                                    totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES ->
+                                                        extraNotes += "佐證檔案：合計超過 100MB 上限，請先回案件頁剪輯壓縮或刪減檔案"
+                                                    else -> {
+                                                        autoAttachPendingUris = files.map { it.uri }.toTypedArray()
+                                                        val trigger = wv.evaluateJson(PortalAutofillScript.TRIGGER_FILE_PICKER_JS)
+                                                        when (trigger?.optString("state")) {
+                                                            "already_attached" -> {
+                                                                autoAttachPendingUris = null
+                                                                val existing = trigger.optInt("count", 0)
+                                                                extraNotes += "佐證檔案：官網已附加 $existing 個檔案，未重複上傳"
+                                                            }
+                                                            "ok" -> {
+                                                                var consumed = false
+                                                                repeat(10) {
+                                                                    if (autoAttachPendingUris == null) {
+                                                                        consumed = true
+                                                                        return@repeat
+                                                                    }
+                                                                    delay(100L)
+                                                                }
+                                                                if (consumed) {
+                                                                    attachedCount = files.size
+                                                                } else {
+                                                                    autoAttachPendingUris = null
+                                                                    wv.evaluateJson(PortalAutofillScript.SCROLL_TO_UPLOAD_JS)
+                                                                    extraNotes += "佐證檔案（共 ${files.size} 檔）：因網頁安全限制無法自動點擊上傳鈕，畫面已捲至「加入檔案」，點一下即可一鍵帶入全部本案影片與截圖"
+                                                                }
+                                                            }
+                                                            else -> {
+                                                                autoAttachPendingUris = null
+                                                                extraNotes += "佐證檔案（共 ${files.size} 檔）：請滑至「檔案上傳 → 加入檔案」一鍵帶入本案影片與截圖"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            val allNotes = result.notes + extraNotes
+                                            if (allNotes.isEmpty() && result.lawChoices.isEmpty()) {
+                                                val attachText = if (attachedCount > 0) "，並已自動附加 $attachedCount 個佐證檔案" else ""
+                                                Toast.makeText(context, "已帶入 ${result.count} 個欄位$attachText", Toast.LENGTH_LONG).show()
+                                            } else {
+                                                if (attachedCount > 0) {
+                                                    Toast.makeText(context, "已自動附加 $attachedCount 個佐證檔案", Toast.LENGTH_SHORT).show()
+                                                }
+                                                fillResult = result.copy(notes = allNotes)
+                                            }
                                         }
                                     }
                                 } finally {
@@ -339,11 +400,20 @@ fun PortalWebViewScreen(
                                 val isSingleMode = fileChooserParams?.mode == FileChooserParams.MODE_OPEN
                                 singleFileOnly = isSingleMode
 
-                                val existingFiles = collectExistingPreparedFiles(reportCase)
-                                if (existingFiles.isNotEmpty()) {
+                                // Auto-attach triggered by our 「一鍵帶入欄位」 button (only for multi-file evidence input)
+                                val pendingAuto = autoAttachPendingUris
+                                if (!isSingleMode && pendingAuto != null) {
+                                    autoAttachPendingUris = null
+                                    pendingFileCallback?.onReceiveValue(pendingAuto)
+                                    pendingFileCallback = null
+                                    return true
+                                }
+
+                                if (isSingleMode) {
+                                    // Single-file input is for ARC ID photo; never attach dashcam evidence videos here
+                                    systemSingleFilePicker.launch(arrayOf("image/*"))
+                                } else if (preparedUploadFiles.isNotEmpty()) {
                                     showFileAttachDialog = true
-                                } else if (isSingleMode) {
-                                    systemSingleFilePicker.launch(arrayOf("video/*", "image/*"))
                                 } else {
                                     systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
                                 }
@@ -406,11 +476,11 @@ fun PortalWebViewScreen(
         )
     }
 
-    // One-tap attach prepared case evidence files to the portal <input type="file">
+    // One-tap attach prepared case evidence files (primary video + extra videos + snapshots)
     if (showFileAttachDialog) {
-        val preparedFiles = collectExistingPreparedFiles(reportCase)
-            .take(TaichungPortalConfig.MAX_FILE_COUNT)
-        val totalBytes = preparedFiles.sumOf { it.length() }
+        val preparedFiles = preparedUploadFiles
+        val totalBytes = preparedFiles.sumOf { it.sizeBytes }
+        val exceedsCount = preparedFiles.size > TaichungPortalConfig.MAX_FILE_COUNT
         val exceeds100Mb = totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES
 
         AlertDialog(
@@ -423,67 +493,48 @@ fun PortalWebViewScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (singleFileOnly) {
-                            "此上傳欄每次接受 1 個檔案，請點選要帶入的素材："
-                        } else {
-                            "已備妥本案素材（共 ${preparedFiles.size} / 5 檔，合計 ${"%.2f".format(totalBytes / (1024.0 * 1024.0))} MB）："
-                        }
+                        "已備妥本案素材（共 ${preparedFiles.size} / 5 檔，合計 ${"%.2f".format(totalBytes / (1024.0 * 1024.0))} MB）："
                     )
-                    if (exceeds100Mb) {
+                    if (exceedsCount) {
                         Text(
-                            "⚠ 合計超過臺中 100MB 上限，請先返回降低影片容量或移除部分截圖！",
+                            "⚠ 超過臺中 5 個檔案上限，請先返回案件頁移除部分影片或截圖！",
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    preparedFiles.forEach { file ->
-                        val sizeMb = "%.2f".format(file.length() / (1024.0 * 1024.0))
-                        if (singleFileOnly) {
-                            OutlinedButton(
-                                onClick = {
-                                    showFileAttachDialog = false
-                                    val authority = "${context.packageName}.fileprovider"
-                                    val uri = runCatching { FileProvider.getUriForFile(context, authority, file) }.getOrNull()
-                                    pendingFileCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
-                                    pendingFileCallback = null
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("${file.name} ($sizeMb MB)", maxLines = 1)
-                            }
-                        } else {
-                            Text("• ${file.name} ($sizeMb MB)", style = MaterialTheme.typography.bodySmall)
-                        }
+                    if (exceeds100Mb) {
+                        Text(
+                            "⚠ 合計超過臺中 100MB 上限，請先返回降低影片容量或移除部分檔案！",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    preparedFiles.forEach { item ->
+                        val sizeMb = "%.2f".format(item.sizeBytes / (1024.0 * 1024.0))
+                        val kind = if (item.isVideo) "影片" else "截圖"
+                        Text("• [$kind] ${item.name} ($sizeMb MB)", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },
             confirmButton = {
-                if (!singleFileOnly) {
-                    Button(
-                        enabled = !exceeds100Mb && preparedFiles.isNotEmpty(),
-                        onClick = {
-                            showFileAttachDialog = false
-                            val authority = "${context.packageName}.fileprovider"
-                            val uris = preparedFiles.mapNotNull { f ->
-                                runCatching { FileProvider.getUriForFile(context, authority, f) }.getOrNull()
-                            }.toTypedArray()
-                            pendingFileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris)
-                            pendingFileCallback = null
-                        }
-                    ) {
-                        Text("一鍵帶入全部本案素材")
+                Button(
+                    enabled = !exceedsCount && !exceeds100Mb && preparedFiles.isNotEmpty(),
+                    onClick = {
+                        showFileAttachDialog = false
+                        val uris = preparedFiles.map { it.uri }.toTypedArray()
+                        pendingFileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris)
+                        pendingFileCallback = null
                     }
+                ) {
+                    Text("一鍵帶入全部本案素材（${preparedFiles.size} 檔）")
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
                     showFileAttachDialog = false
-                    if (singleFileOnly) {
-                        systemSingleFilePicker.launch(arrayOf("video/*", "image/*"))
-                    } else {
-                        systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
-                    }
+                    systemMultiFilePicker.launch(arrayOf("video/*", "image/*"))
                 }) {
                     Text("改從系統相簿挑選")
                 }

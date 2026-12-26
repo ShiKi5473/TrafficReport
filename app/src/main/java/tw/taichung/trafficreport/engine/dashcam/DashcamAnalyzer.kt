@@ -3,6 +3,7 @@ package tw.taichung.trafficreport.engine.dashcam
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -78,16 +79,30 @@ class DashcamAnalyzer(
         if (filenameTs != null) logs += "檔名時間: ${filenameTs.dateTime}"
         if (mp4Ts != null) logs += "MP4建立時間: ${mp4Ts.dateTime}"
 
-        // 2. Parse MP4 GPS (ISO 6709 + embedded NMEA + Novatek binary track)
-        onStageUpdate("掃描行車記錄器內嵌 GPS 軌跡 (NMEA / Novatek)...")
+        // 2. Parse MP4 GPS (fast seekable Astro `moov/gps ` & Recora `RECGPS01`, then streaming NMEA/Novatek fallback)
+        onStageUpdate("掃描行車記錄器內嵌 GPS 軌跡 (NMEA / Novatek / Recora)...")
         val isoPoint = Mp4GpsExtractor.parseIso6709Location(mp4LocationRaw)
-        val streamTrack = runCatching {
-            context.contentResolver.openInputStream(videoUri)?.use { stream ->
-                Mp4GpsExtractor.extractFromStream(stream, durationMs)
+        val indexedTrack = runCatching {
+            context.contentResolver.openFileDescriptor(videoUri, "r")?.use { pfd ->
+                ParcelFileDescriptor.AutoCloseInputStream(pfd).channel.use { channel ->
+                    Mp4GpsExtractor.extractFromChannel(channel)
+                }
             } ?: emptyList()
         }.getOrElse {
-            logs += "掃描 MP4 內嵌 GPS 時略過: ${it.message}"
+            logs += "讀取 MP4 GPS 索引時略過: ${it.message}"
             emptyList()
+        }
+        val streamTrack = if (indexedTrack.isNotEmpty()) {
+            indexedTrack
+        } else {
+            runCatching {
+                context.contentResolver.openInputStream(videoUri)?.use { stream ->
+                    Mp4GpsExtractor.extractFromStream(stream, durationMs)
+                } ?: emptyList()
+            }.getOrElse {
+                logs += "掃描 MP4 內嵌 GPS 時略過: ${it.message}"
+                emptyList()
+            }
         }
         if (streamTrack.isNotEmpty()) {
             logs += "成功解析內嵌 GPS 軌跡點：${streamTrack.size} 筆 (${streamTrack.first().source})"
@@ -119,10 +134,11 @@ class DashcamAnalyzer(
             isoPoint != null -> listOf(isoPoint)
             else -> emptyList()
         }
-        val primaryCoord = knownCoordinate ?: Mp4GpsExtractor.findClosestPoint(combinedTrack, effectiveAnchorMs)
+        val closestTrackPoint = Mp4GpsExtractor.findClosestPoint(combinedTrack, effectiveAnchorMs)
+        val primaryCoord = knownCoordinate ?: closestTrackPoint
 
         // 5. Fuse best timestamp (prefer exact anchor Watermark OCR > GPS RMC UTC > Filename > MP4 Metadata)
-        val gpsRmcTs = primaryCoord?.utcTime?.let {
+        val gpsRmcTs = (primaryCoord?.utcTime ?: closestTrackPoint?.utcTime)?.let {
             ExtractedTimestamp(it, "MP4 內嵌 GPS 衛星時間", 0.96f)
         }
         val bestStartOrExactTs: ExtractedTimestamp? = when {

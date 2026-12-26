@@ -113,7 +113,12 @@ class EditorViewModel(
             val profile = app.profileStore.getProfileOnce()
             val loaded = app.repository.getCaseById(caseId) ?: ReportCase(id = caseId)
             val totalBytes = withContext(Dispatchers.IO) {
-                app.evidencePackager.calculateTotalPackageBytes(loaded.exportedVideoPath, loaded.snapshotPaths)
+                app.evidencePackager.calculateTotalPackageBytes(
+                    videoPath = loaded.exportedVideoPath,
+                    snapshotPaths = loaded.snapshotPaths,
+                    sourceVideoUri = loaded.sourceVideoUri,
+                    extraVideoPaths = loaded.extraVideoPaths
+                )
             }
             _uiState.update {
                 it.copy(
@@ -155,7 +160,12 @@ class EditorViewModel(
     private fun refreshTotalPackageBytes() {
         val cur = _uiState.value.reportCase
         viewModelScope.launch(Dispatchers.IO) {
-            val bytes = app.evidencePackager.calculateTotalPackageBytes(cur.exportedVideoPath, cur.snapshotPaths)
+            val bytes = app.evidencePackager.calculateTotalPackageBytes(
+                videoPath = cur.exportedVideoPath,
+                snapshotPaths = cur.snapshotPaths,
+                sourceVideoUri = cur.sourceVideoUri,
+                extraVideoPaths = cur.extraVideoPaths
+            )
             _uiState.update { it.copy(totalPackageBytes = bytes) }
         }
     }
@@ -546,8 +556,8 @@ class EditorViewModel(
     fun captureSnapshotAt(timeMs: Long) {
         val current = _uiState.value.reportCase
         if (current.sourceVideoUri.isBlank()) return
-        if (current.snapshotPaths.size >= 4) {
-            _uiState.update { it.copy(bannerMessage = "已達 4 張截圖上限（保留 1 個名額給影片，符合臺中 5 檔限制）") }
+        if (current.totalEvidenceFileCount() >= ReportCase.MAX_PORTAL_FILES) {
+            _uiState.update { it.copy(bannerMessage = "已達臺中檢舉系統 ${ReportCase.MAX_PORTAL_FILES} 個檔案上限，請先移除部分影片或截圖") }
             return
         }
         viewModelScope.launch {
@@ -563,6 +573,67 @@ class EditorViewModel(
             } else {
                 _uiState.update { it.copy(bannerMessage = "擷取截圖失敗，請換一個影格再試") }
             }
+        }
+    }
+
+    fun addExtraEvidenceVideos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val current = _uiState.value.reportCase
+        val remainingSlots = (ReportCase.MAX_PORTAL_FILES - current.totalEvidenceFileCount()).coerceAtLeast(0)
+        if (remainingSlots <= 0) {
+            _uiState.update { it.copy(bannerMessage = "已達臺中檢舉系統 ${ReportCase.MAX_PORTAL_FILES} 個檔案上限") }
+            return
+        }
+        val selected = uris.take(remainingSlots)
+        val skipped = uris.size - selected.size
+        viewModelScope.launch {
+            val addedPaths = withContext(Dispatchers.IO) {
+                selected.mapNotNull { uri ->
+                    val name = app.dashcamAnalyzer.queryDisplayName(uri)
+                    app.evidencePackager.copyExtraEvidenceVideo(uri, current.id, name)?.absolutePath
+                }
+            }
+            if (addedPaths.isEmpty()) {
+                _uiState.update { it.copy(bannerMessage = "無法讀取所選影片，請再試一次") }
+                return@launch
+            }
+            val updated = updateCaseAndReturn { old ->
+                old.copy(extraVideoPaths = old.extraVideoPaths + addedPaths)
+            }
+            val totalBytes = withContext(Dispatchers.IO) {
+                app.evidencePackager.calculateTotalPackageBytes(
+                    videoPath = updated.exportedVideoPath,
+                    snapshotPaths = updated.snapshotPaths,
+                    sourceVideoUri = updated.sourceVideoUri,
+                    extraVideoPaths = updated.extraVideoPaths
+                )
+            }
+            val overLimit = totalBytes > ReportCase.MAX_PORTAL_TOTAL_BYTES
+            val skipNote = if (skipped > 0) "（已略過 $skipped 檔以符合 5 檔上限）" else ""
+            val sizeNote = if (overLimit) "，⚠ 合計超過 100MB 上限" else ""
+            _uiState.update {
+                it.copy(
+                    totalPackageBytes = totalBytes,
+                    bannerMessage = "已加入 ${addedPaths.size} 支佐證影片$skipNote$sizeNote"
+                )
+            }
+        }
+    }
+
+    private fun updateCaseAndReturn(transform: (ReportCase) -> ReportCase): ReportCase {
+        val nextState = _uiState.updateAndGet { st ->
+            st.copy(reportCase = transform(st.reportCase))
+        }
+        lastDirtyCase = nextState.reportCase
+        saveChannel.trySend(nextState.reportCase)
+        return nextState.reportCase
+    }
+
+    fun removeExtraEvidenceVideo(path: String) {
+        updateCase { old -> old.copy(extraVideoPaths = old.extraVideoPaths.filterNot { it == path }) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { File(path).delete() }
+            refreshTotalPackageBytes()
         }
     }
 

@@ -140,4 +140,33 @@ class TaichungAddressAndValidationTest {
         assertTrue("Expected estimated size <= 50MB, got $estBytes120s", estBytes120s <= 50L * 1024L * 1024L)
         assertTrue(bitrate120s < bitrate20s)
     }
+
+    @Test
+    fun countsUntrimmedPrimaryExtraVideosAndSnapshotsAndStripsGeneratedGpsNote() {
+        val today = LocalDate.of(2026, 12, 26)
+        val multiCase = ReportCase(
+            sourceVideoUri = "content://media/external/video/media/1",
+            extraVideoPaths = listOf("/tmp/extra1.mp4", "/tmp/extra2.mp4"),
+            snapshotPaths = listOf("/tmp/s1.jpg", "/tmp/s2.jpg"),
+            platePart1 = "ABC",
+            platePart2 = "1234",
+            violationDate = "2026-12-23",
+            violationTimeHHmm = "0830",
+            district = "西屯區",
+            road = "臺灣大道三段",
+            locationNote = "GPS 約 24.16180, 120.64680 附近（請確認門牌或路口）",
+            violationItemId = "art45_wrong_way",
+            violationDescription = "逆向行駛"
+        )
+        assertEquals(3, multiCase.totalVideoFileCount())
+        assertEquals(5, multiCase.totalEvidenceFileCount())
+        assertTrue(multiCase.validateForTaichungPortal(today).none { it.field == "佐證檔案" })
+
+        val sixFiles = multiCase.copy(snapshotPaths = multiCase.snapshotPaths + "/tmp/s3.jpg")
+        assertEquals(6, sixFiles.totalEvidenceFileCount())
+        assertTrue(sixFiles.validateForTaichungPortal(today).any { it.field == "佐證檔案" && it.isBlocking })
+
+        val desc = multiCase.generateDescription()
+        assertFalse("Generated GPS note should not appear in description: $desc", desc.contains("請確認門牌或路口"))
+    }
 }

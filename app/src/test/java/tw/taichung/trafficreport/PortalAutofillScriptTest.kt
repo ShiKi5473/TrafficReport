@@ -10,7 +10,13 @@ class PortalAutofillScriptTest {
 
     @Test
     fun everyScriptChecksOriginBeforeTouchingThePage() {
-        listOf(PortalAutofillScript.SNAPSHOT_JS, PortalAutofillScript.applyJs(mapOf("zip" to "407"))).forEach { js ->
+        listOf(
+            PortalAutofillScript.SNAPSHOT_JS,
+            PortalAutofillScript.applyJs(mapOf("zip" to "407")),
+            PortalAutofillScript.TRIGGER_FILE_PICKER_JS,
+            PortalAutofillScript.SCROLL_TO_UPLOAD_JS,
+            PortalAutofillScript.PHOTOS_COUNT_JS
+        ).forEach { js ->
             val guard = js.indexOf("location.hostname !== 'tvrweb.police.taichung.gov.tw'")
             assertTrue(guard >= 0 && js.contains("location.protocol !== 'https:'"))
             assertTrue(guard < js.indexOf("document.querySelectorAll"))
