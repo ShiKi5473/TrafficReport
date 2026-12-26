@@ -65,11 +65,17 @@ jobs:
 
       - name: Verify APK signature
         run: |
+          EXPECTED_SHA256="d8af560b17a1adac781c6009cf221b802a92b6b29db1600edc653a72a67e1cfe"
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           CERTS=$("$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk)
           echo "$CERTS"
           if echo "$CERTS" | grep -q "CN=Android Debug"; then
             echo "::error::The APK is signed with a debug key"
+            exit 1
+          fi
+          ACTUAL_SHA256=$(echo "$CERTS" | awk -F': ' '/certificate SHA-256 digest:/ { print tolower($NF) }' | sort -u)
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::APK signing certificate SHA-256 ($ACTUAL_SHA256) does not match pinned release key ($EXPECTED_SHA256)"
             exit 1
           fi
 
